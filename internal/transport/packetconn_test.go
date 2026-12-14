@@ -144,6 +144,9 @@ func TestPacketConnAdapterCloseUnblocksItsReader(t *testing.T) {
 	}
 
 	second := transport.NewPacketConnAdapter(pc, server.LocalAddr())
+	if _, err := first.Write([]byte("stale")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("old adapter Write = %v, want net.ErrClosed", err)
+	}
 	_, err := server.WriteTo([]byte("for the second"), pc.LocalAddr())
 	if err != nil {
 		t.Fatalf("WriteTo: %v", err)

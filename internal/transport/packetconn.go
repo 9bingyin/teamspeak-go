@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -23,6 +24,11 @@ type packetConnAdapter struct {
 	pc     net.PacketConn
 	remote net.Addr
 	closed atomic.Bool
+	// The adapter owns one reference until Close returns. Each in-flight
+	// WriteTo holds another; only then may a new session reuse pc.
+	mu    sync.Mutex
+	users int
+	idle  chan struct{}
 }
 
 // PacketConnWriter is the write half of the adapter, useful to callers that
@@ -47,7 +53,7 @@ type PacketConnWriter interface {
 func NewPacketConnAdapter(pc net.PacketConn, remote net.Addr) io.ReadWriteCloser {
 	_ = pc.SetReadDeadline(time.Time{})
 
-	return &packetConnAdapter{pc: pc, remote: remote}
+	return &packetConnAdapter{pc: pc, remote: remote, users: 1, idle: make(chan struct{})}
 }
 
 // LocalAddr is the address of the caller's PacketConn.
@@ -62,8 +68,11 @@ func (a *packetConnAdapter) Read(p []byte) (int, error) {
 		if a.closed.Load() {
 			return 0, net.ErrClosed
 		}
-		if err != nil || a.remote == nil || sameAddr(from, a.remote) {
+		if a.remote == nil || sameAddr(from, a.remote) {
 			return n, err
+		}
+		if err != nil {
+			return 0, err
 		}
 	}
 }
@@ -85,6 +94,15 @@ func sameAddr(from, want net.Addr) bool {
 }
 
 func (a *packetConnAdapter) Write(p []byte) (int, error) {
+	a.mu.Lock()
+	if a.closed.Load() {
+		a.mu.Unlock()
+
+		return 0, net.ErrClosed
+	}
+	a.users++
+	a.mu.Unlock()
+	defer a.release()
 	if a.remote == nil {
 		return 0, errNoRemoteAddress
 	}
@@ -92,11 +110,22 @@ func (a *packetConnAdapter) Write(p []byte) (int, error) {
 	return a.pc.WriteTo(p, a.remote)
 }
 
+func (a *packetConnAdapter) release() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.users--
+	if a.users == 0 {
+		close(a.idle)
+	}
+}
+
 // Close stops the adapter's reader without closing pc.
 func (a *packetConnAdapter) Close() error {
 	if a.closed.Swap(true) {
 		return nil
 	}
+
+	defer a.release()
 
 	return a.pc.SetReadDeadline(time.Now())
 }

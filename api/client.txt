@@ -52,6 +52,7 @@ func WhisperToChannelCommanders(scope GroupWhisperScope) GroupWhisperTarget
 func WhisperToChannelGroup(scope GroupWhisperScope, id teamspeak.ChannelGroupID) GroupWhisperTarget
 func WhisperToServerGroup(scope GroupWhisperScope, id teamspeak.ServerGroupID) GroupWhisperTarget
 func WithCommandMiddleware(mw ...CommandMiddleware) Option
+func WithConnectionTimeouts(response time.Duration, reconnectAttempt time.Duration) Option
 func WithDefaultChannel(channel string) Option
 func WithDefaultChannelPassword(password string) Option
 func WithEventMiddleware(mw ...EventMiddleware) Option

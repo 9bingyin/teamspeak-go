@@ -48,7 +48,7 @@ const (
 	unackedReceiveWindowSize = 1 << 15
 	// PingInterval is how often a ping is sent once the handshake completes.
 	PingInterval = 5 * time.Second
-	// PacketTimeout is how long the server may stay silent, or leave a command
+	// PacketTimeout is the default time the server may stay silent, or leave a command
 	// unacknowledged, before the connection is closed with ErrTimedOut.
 	PacketTimeout = 60 * time.Second
 	// MaxRetryInterval caps the doubling interval between resends.
@@ -88,8 +88,7 @@ const (
 )
 
 var (
-	// ErrTimedOut reports a connection the server stopped answering: nothing
-	// arrived, or a packet went unacknowledged, for PacketTimeout.
+	// ErrTimedOut reports that the server did not answer in time.
 	ErrTimedOut = errors.New("connection timed out: the server stopped answering")
 	// ErrNoWhisperTargets is returned when a whisper is sent to no one.
 	ErrNoWhisperTargets = errors.New("whisper requires at least one target client or channel")
@@ -156,8 +155,15 @@ type pooledBuffer struct {
 // next id and generation for their type, resends commands until they are
 // acknowledged, and delivers received packets in order through OnPacket.
 type PacketHandler struct {
-	lastMessageReceived time.Time
-	conn                io.ReadWriteCloser
+	// ResponseTimeout defaults to PacketTimeout; override it before Start.
+	ResponseTimeout time.Duration
+	// Until the welcome completes, lastResponse is the start of the current
+	// setup phase: pongs cannot finish a handshake or deliver the channel list.
+	lastResponse time.Time
+	ready        bool
+	lastWriteErr error
+	writeErrMu   sync.Mutex
+	conn         io.ReadWriteCloser
 	// stats is what the connection has measured of itself.
 	stats *connStats
 	// closeCause is why the handler closed itself, reported to OnClosed; nil
@@ -166,6 +172,7 @@ type PacketHandler struct {
 	commandQueue           map[uint16]*Packet
 	commandLowQueue        map[uint16]*Packet
 	stopCh                 chan struct{}
+	resendCh               chan []*resendPacket
 	recvWindowCommand      *GenerationWindow
 	recvWindowCommandLow   *GenerationWindow
 	recvWindowVoice        *GenerationWindow
@@ -206,6 +213,7 @@ type PacketHandler struct {
 	// sees the connection and closes it, or makes Start refuse it.
 	lifecycleMu sync.Mutex
 	closed      atomic.Bool
+	discard     atomic.Bool
 	started     atomic.Bool
 	// resends counts the packets sent again by the resend loop.
 	resends atomic.Int64
@@ -259,6 +267,7 @@ func NewPacketHandler(tsCrypt *crypto.Crypt, logger *slog.Logger) *PacketHandler
 		stats:                  newConnStats(),
 		packetProcessCh:        make(chan *pooledBuffer, packetProcessQueueSize),
 		stopCh:                 make(chan struct{}),
+		resendCh:               make(chan []*resendPacket, 1),
 		recvWindowCommand:      NewGenerationWindow(1<<16, ReceivePacketWindowSize),
 		recvWindowCommandLow:   NewGenerationWindow(1<<16, ReceivePacketWindowSize),
 		recvWindowVoice:        NewGenerationWindow(1<<16, unackedReceiveWindowSize),
@@ -269,7 +278,8 @@ func NewPacketHandler(tsCrypt *crypto.Crypt, logger *slog.Logger) *PacketHandler
 		sendWindowCommandLow:   NewGenerationWindow(1<<16, ReceivePacketWindowSize),
 		commandQueue:           make(map[uint16]*Packet),
 		commandLowQueue:        make(map[uint16]*Packet),
-		lastMessageReceived:    time.Now(),
+		ResponseTimeout:        PacketTimeout,
+		lastResponse:           time.Now(),
 	}
 	h.clientEkID.Store(-1)
 
@@ -296,10 +306,23 @@ func (h *PacketHandler) LocalAddr() string {
 	return ""
 }
 
-// SetClientID sets the client id the server assigned, which every packet the
-// client sends carries in its header.
+// SetClientID records the id assigned by initserver for outgoing packets
+// and starts the timeout for the server's welcome sequence.
 func (h *PacketHandler) SetClientID(id uint16) {
 	h.clientID.Store(uint32(id))
+	h.mu.Lock()
+	h.lastResponse = time.Now()
+	h.mu.Unlock()
+}
+
+// WelcomeComplete starts monitoring round trips once the channel list is in.
+func (h *PacketHandler) WelcomeComplete() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.ready && h.clientID.Load() != 0 {
+		h.ready = true
+		h.lastResponse = time.Now()
+	}
 }
 
 // Connect resolves and dials addr over UDP, both bounded by ctx, and calls
@@ -316,8 +339,8 @@ func (h *PacketHandler) Connect(ctx context.Context, addr string) error {
 }
 
 // WaitReaderStopped waits, until ctx is done, for a closed handler's receive
-// loop to stop reading from its connection. A handler that never started
-// returns at once.
+// loop to stop reading and for writes on a shared PacketConn to finish.
+// A handler that never started returns at once.
 //
 // A connection that outlives the handler — a caller's PacketConn — must not
 // be read by two handlers at once, or the old one takes datagrams meant for
@@ -328,15 +351,37 @@ func (h *PacketHandler) WaitReaderStopped(ctx context.Context) error {
 	}
 	select {
 	case <-h.readerDone:
-		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if a, ok := h.conn.(*packetConnAdapter); ok {
+		select {
+		case <-a.idle:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	return nil
+}
+
+// StartPacketConn attaches the caller's socket only if this attempt is
+// still current. Even constructing the adapter changes the read deadline.
+func (h *PacketHandler) StartPacketConn(pc net.PacketConn, remote net.Addr) error {
+	h.lifecycleMu.Lock()
+	if h.closed.Load() {
+		h.lifecycleMu.Unlock()
+
+		return net.ErrClosed
+	}
+
+	return h.startLocked(NewPacketConnAdapter(pc, remote))
 }
 
 // Start attaches conn to the handler, launches background goroutines, and sends
 // the initial Init1 handshake packet. conn must implement io.ReadWriteCloser
 // with datagram-style semantics (each Write produces one discrete message).
+// Close must unblock concurrent reads and writes.
 func (h *PacketHandler) Start(conn io.ReadWriteCloser) error {
 	h.lifecycleMu.Lock()
 	if h.closed.Load() {
@@ -345,7 +390,14 @@ func (h *PacketHandler) Start(conn io.ReadWriteCloser) error {
 
 		return net.ErrClosed
 	}
+
+	return h.startLocked(conn)
+}
+
+// startLocked attaches conn and releases lifecycleMu before callbacks run.
+func (h *PacketHandler) startLocked(conn io.ReadWriteCloser) error {
 	h.mu.Lock()
+	h.lastResponse = time.Now()
 	h.packetCounter[PacketTypeCommand]++
 	h.packetCounter[PacketTypeInit1] = 101
 	h.mu.Unlock()
@@ -358,18 +410,25 @@ func (h *PacketHandler) Start(conn io.ReadWriteCloser) error {
 	go h.receiveLoop()
 	go h.processLoop()
 	go h.resendLoop()
-	go h.pingLoop()
 
 	if h.OnOpen != nil {
 		h.OnOpen(h.LocalAddr())
 	}
 
-	init1Data, err := handshake.StartInit1()
-	if err != nil {
-		return err
-	}
+	// A caller-owned PacketConn may outlive this attempt, even if its
+	// first WriteTo is stuck. Leave that write on the existing writer.
+	sent := make(chan struct{})
+	go h.maintenanceWrites(sent)
+	select {
+	case <-sent:
+		return nil
+	case <-h.stopCh:
+		if h.closeCause != nil {
+			return h.closeCause
+		}
 
-	return h.SendPacket(byte(PacketTypeInit1), init1Data, 0)
+		return net.ErrClosed
+	}
 }
 
 // SendPacket sends data as one packet of type pType, splitting a command
@@ -451,16 +510,24 @@ func (h *PacketHandler) sendPacket(pType byte, data []byte, flags byte, dummy bo
 	copy(final[8:13], header)
 	copy(final[13:], ciphertext)
 
-	_, err = h.write(final[:tagSize+headerSize+len(ciphertext)])
-
-	rp := &resendPacket{
-		packet:       p,
-		firstSend:    time.Now(),
-		lastSend:     time.Now(),
-		nextInterval: resendBaseInterval,
-		dummy:        dummy,
+	// Publish the id before Write: a reply can arrive before Write returns.
+	now := time.Now()
+	switch PacketType(pType) {
+	case PacketTypeInit1, PacketTypeCommand, PacketTypeCommandLow:
+		h.trackResendPacket(pType, p, &resendPacket{
+			packet: p, firstSend: now, lastSend: now,
+			nextInterval: resendBaseInterval, dummy: dummy,
+		})
+	case PacketTypePing:
+		h.stats.pingSent(pID, now)
 	}
-	h.trackResendPacket(pType, p, rp)
+
+	_, err = h.write(final[:tagSize+headerSize+len(ciphertext)])
+	if err != nil && pType == byte(PacketTypePing) {
+		h.stats.mu.Lock()
+		delete(h.stats.pings, pID)
+		h.stats.mu.Unlock()
+	}
 
 	return err
 }
@@ -475,74 +542,51 @@ func (h *PacketHandler) sendPong(pID uint16, dummy bool) error {
 }
 
 func (h *PacketHandler) receiveLoop() {
-	var finalErr error
-	defer func() {
-		// After the process loop has returned: whatever it was delivering is
-		// delivered before the close is reported, never after.
-		<-h.processDone
-		if h.OnClosed != nil {
-			h.OnClosed(finalErr)
-		}
-	}()
-
 	for {
 		buf := getPooledBytes(&bufPool, udpReadBufferSize)
 		n, err := h.conn.Read(buf)
 		readAt := time.Now()
-		if err == nil && n > maxDatagramSize {
+		switch {
+		case n > maxDatagramSize:
 			h.logger.Debug("datagram too large, dropping it", slog.Int("min_length", n))
 			putPooledBytes(&bufPool, buf)
-
-			continue
-		}
-		if err != nil {
-			close(h.readerDone)
+		case n <= 0:
 			putPooledBytes(&bufPool, buf)
+		default:
 			select {
-			case <-h.stopCh:
-				h.lifecycleMu.Lock()
-				finalErr = h.closeCause
-				h.lifecycleMu.Unlock()
-
-				return
+			case h.packetProcessCh <- &pooledBuffer{buf: buf, n: n, readAt: readAt}:
 			default:
-				// Debug, not Error: the error goes to OnClosed, which reports it.
-				h.logger.Debug("udp read failed", slog.Any("error", err))
-				finalErr = err
-
-				return
+				h.logger.Warn("packet process channel full, dropping packet")
+				putPooledBytes(&bufPool, buf)
 			}
 		}
+		if err != nil {
+			// Interrupt blocked writes (including an ACK on the process loop)
+			// before waiting for delivery of a final refusal or kick.
+			close(h.readerDone)
+			_ = h.shutdown(err)
+			close(h.packetProcessCh)
+			<-h.processDone
+			if h.OnClosed != nil {
+				h.OnClosed(h.closeCause)
+			}
 
-		select {
-		case h.packetProcessCh <- &pooledBuffer{buf: buf, n: n, readAt: readAt}:
-		default:
-			h.logger.Warn("packet process channel full, dropping packet")
-			putPooledBytes(&bufPool, buf)
+			return
 		}
 	}
 }
 
 func (h *PacketHandler) processLoop() {
 	defer close(h.processDone)
-	for {
-		select {
-		case <-h.stopCh:
-			return
-		case pb := <-h.packetProcessCh:
-			// select picks at random when both are ready: a packet buffered
-			// before the close is not handled after it.
-			if h.closed.Load() {
-				putPooledBytes(&bufPool, pb.buf)
-
-				return
-			}
-			h.handleRawPacketSafely(pb.buf[:pb.n], pb.readAt)
+	for pb := range h.packetProcessCh {
+		// On a read failure drain the queue; explicit Close abandons it.
+		if h.discard.Load() {
 			putPooledBytes(&bufPool, pb.buf)
-			if h.closed.Load() {
-				return
-			}
+
+			return
 		}
+		h.handleRawPacketSafely(pb.buf[:pb.n], pb.readAt)
+		putPooledBytes(&bufPool, pb.buf)
 	}
 }
 
@@ -595,14 +639,14 @@ func (h *PacketHandler) handleRawPacketAt(raw []byte, readAt time.Time) {
 		return
 	}
 	h.advanceReceiveGeneration(p)
-	// Only a packet that authenticates counts as hearing from the server;
-	// noise must not keep a dead connection from timing out.
-	h.markMessageReceived()
 	h.stats.traffic.recordReceived(p.Type(), len(raw), p.ReceivedAt)
 	p.Data = decrypted.plaintext
 
 	if p.Type() == PacketTypePong && len(p.Data) >= ackDataSize {
-		h.stats.pongReceived(binary.BigEndian.Uint16(p.Data), p.ReceivedAt)
+		sent := h.stats.pongReceived(binary.BigEndian.Uint16(p.Data), p.ReceivedAt)
+		h.mu.Lock()
+		h.noteResponseLocked(sent, p.ReceivedAt)
+		h.mu.Unlock()
 	}
 
 	if p.Type() == PacketTypePing {
@@ -692,10 +736,12 @@ func parseServerPacket(header []byte) *Packet {
 	return p
 }
 
-func (h *PacketHandler) markMessageReceived() {
-	h.mu.Lock()
-	h.lastMessageReceived = time.Now()
-	h.mu.Unlock()
+// Incoming speech and server pings prove only the downlink. Count a reply
+// once, to a recent probe or command, never a delayed reply to an older one.
+func (h *PacketHandler) noteResponseLocked(sent, received time.Time) {
+	if h.ready && !sent.Before(h.lastResponse) && !received.Before(sent) && received.Sub(sent) <= PingInterval {
+		h.lastResponse = received
+	}
 }
 
 func (h *PacketHandler) resolvePacketGeneration(p *Packet) uint32 {
@@ -947,7 +993,11 @@ func (h *PacketHandler) updatePostReceiveState(p *Packet) {
 		h.logger.Debug("received ack from server",
 			slog.Uint64("target_type", uint64(targetType)),
 			slog.Uint64("id", uint64(ackID)))
-		delete(h.ackManager, (targetType<<16)|uint32(ackID))
+		key := (targetType << 16) | uint32(ackID)
+		if rp := h.ackManager[key]; rp != nil {
+			h.noteResponseLocked(rp.lastSend, p.ReceivedAt)
+			delete(h.ackManager, key)
+		}
 		if targetType == uint32(PacketTypeCommand) {
 			// Acknowledged under the real key: the dummy-key Ack is no
 			// longer due.
@@ -1139,16 +1189,32 @@ func (h *PacketHandler) advanceQueueWindow(queue map[uint16]*Packet, nextID *uin
 	}
 }
 
-func (h *PacketHandler) pingLoop() {
+// The initial handshake, pings and retransmissions share a writer. Timeout
+// checks run independently, even if Write blocks until Close.
+func (h *PacketHandler) maintenanceWrites(sent chan<- struct{}) {
+	init1Data, err := handshake.StartInit1()
+	if err == nil {
+		err = h.SendPacket(byte(PacketTypeInit1), init1Data, 0)
+	}
+	if err != nil {
+		_ = h.shutdown(err)
+
+		return
+	}
+	close(sent)
+
 	ticker := time.NewTicker(PingInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-h.stopCh:
 			return
+		case batch := <-h.resendCh:
+			for _, rp := range batch {
+				h.doResend(rp)
+			}
 		case <-ticker.C:
 			if h.TsCrypt.InitComplete() {
-				h.notePing()
 				_ = h.SendPacket(byte(PacketTypePing), []byte{}, byte(PacketFlagUnencrypted))
 			}
 		}
@@ -1190,8 +1256,7 @@ func (h *PacketHandler) checkResends() {
 	now := time.Now()
 	var closeErr error
 
-	if now.Sub(h.lastMessageReceived) > PacketTimeout {
-		h.logger.Warn("idle timeout: no packets received", slog.Duration("timeout", PacketTimeout))
+	if now.Sub(h.lastResponse) >= h.ResponseTimeout {
 		closeErr = ErrTimedOut
 	}
 	if stalledHole(h.commandQueue, h.nextCommandID, now) ||
@@ -1200,52 +1265,73 @@ func (h *PacketHandler) checkResends() {
 		closeErr = ErrCommandStalled
 	}
 
-	if h.initPacketCheck != nil {
-		h.doResend(h.initPacketCheck, now)
+	// At most one queued batch, however long a write takes. The next tick
+	// will pick up new work, but must check every deadline in the meantime.
+	var due []*resendPacket
+	canQueue := len(h.resendCh) == 0 // only checkResends sends, under h.mu
+	if rp := h.initPacketCheck; canQueue && rp != nil && now.Sub(rp.lastSend) >= rp.nextInterval {
+		due = append(due, rp)
 	}
-	for key, rp := range h.ackManager {
-		if now.Sub(rp.firstSend) > PacketTimeout {
-			delete(h.ackManager, key)
+	for _, rp := range h.ackManager {
+		if now.Sub(rp.firstSend) >= h.ResponseTimeout {
 			closeErr = ErrTimedOut
 
 			break
 		}
-		h.doResend(rp, now)
+		if canQueue && now.Sub(rp.lastSend) >= rp.nextInterval {
+			due = append(due, rp)
+		}
+	}
+	if closeErr == nil && len(due) > 0 {
+		h.resendCh <- due
 	}
 	h.mu.Unlock()
+	if closeErr == ErrTimedOut {
+		h.writeErrMu.Lock()
+		if h.lastWriteErr != nil {
+			closeErr = fmt.Errorf("%w: %w", closeErr, h.lastWriteErr)
+		}
+		h.writeErrMu.Unlock()
+	}
 	if closeErr != nil {
 		_ = h.closeWith(closeErr)
 	}
 }
 
-func (h *PacketHandler) doResend(rp *resendPacket, now time.Time) {
-	if now.Sub(rp.lastSend) >= rp.nextInterval {
-		rp.lastSend = now
-		rp.retryCount++
-		h.resends.Add(1)
-		rp.nextInterval *= 2
-		if rp.nextInterval > MaxRetryInterval {
-			rp.nextInterval = MaxRetryInterval
-		}
+func (h *PacketHandler) doResend(rp *resendPacket) {
+	h.mu.Lock()
+	// It may have been acknowledged or superseded while queued.
+	key := uint32(rp.packet.Type())<<16 | uint32(rp.packet.ID)
+	pending := h.initPacketCheck == rp || h.ackManager[key] == rp
+	now := time.Now()
+	if h.closed.Load() || !pending || now.Sub(rp.lastSend) < rp.nextInterval {
+		h.mu.Unlock()
 
-		unencrypted := (rp.packet.Flags()&PacketFlagUnencrypted != 0)
-		header := rp.packet.BuildC2SHeader()
-		h.logger.Debug("resending packet",
-			slog.Uint64("type", uint64(rp.packet.Type())),
-			slog.Uint64("id", uint64(rp.packet.ID)),
-			slog.Int("retry_count", rp.retryCount),
-			slog.Duration("next_interval", rp.nextInterval))
-		ciphertext, tag, _ := h.TsCrypt.Encrypt(
-			byte(rp.packet.Type()), rp.packet.ID, rp.packet.GenerationID, header, rp.packet.Data, rp.dummy, unencrypted,
-		)
-		final := make([]byte, tagSize+headerSize+len(ciphertext))
-		copy(final[0:8], tag)
-		copy(final[8:13], header)
-		copy(final[13:], ciphertext)
-		_, err := h.write(final)
-		if err != nil {
-			h.logger.Warn("resend write failed", slog.Any("error", err))
-		}
+		return
+	}
+	rp.lastSend = now
+	rp.retryCount++
+	h.resends.Add(1)
+	rp.nextInterval = min(2*rp.nextInterval, MaxRetryInterval)
+	h.mu.Unlock()
+
+	unencrypted := (rp.packet.Flags()&PacketFlagUnencrypted != 0)
+	header := rp.packet.BuildC2SHeader()
+	h.logger.Debug("resending packet",
+		slog.Uint64("type", uint64(rp.packet.Type())),
+		slog.Uint64("id", uint64(rp.packet.ID)),
+		slog.Int("retry_count", rp.retryCount),
+		slog.Duration("next_interval", rp.nextInterval))
+	ciphertext, tag, _ := h.TsCrypt.Encrypt(
+		byte(rp.packet.Type()), rp.packet.ID, rp.packet.GenerationID, header, rp.packet.Data, rp.dummy, unencrypted,
+	)
+	final := make([]byte, tagSize+headerSize+len(ciphertext))
+	copy(final[0:8], tag)
+	copy(final[8:13], header)
+	copy(final[13:], ciphertext)
+	_, err := h.write(final)
+	if err != nil && !h.closed.Load() {
+		h.logger.Warn("resend write failed", slog.Any("error", err))
 	}
 }
 
@@ -1466,11 +1552,19 @@ func (h *PacketHandler) checkWhisper(clients []uint16, channels []uint64) error 
 // write sends one datagram on the connection and counts it, whether it is the
 // first send of a packet or a resend.
 func (h *PacketHandler) write(datagram []byte) (int, error) {
+	if h.closed.Load() {
+		return 0, ErrNotOpen
+	}
 	if len(datagram) > typeByteOffset {
 		h.stats.traffic.recordSent(PacketType(datagram[typeByteOffset]&0x0f), len(datagram), time.Now())
 	}
 
-	return h.conn.Write(datagram)
+	n, err := h.conn.Write(datagram)
+	h.writeErrMu.Lock()
+	h.lastWriteErr = err
+	h.writeErrMu.Unlock()
+
+	return n, err
 }
 
 // Traffic returns what the connection has carried so far, per class.
@@ -1482,16 +1576,6 @@ func (h *PacketHandler) Traffic() Traffic {
 // deviation over the last ten pongs; the bool is false before the first.
 func (h *PacketHandler) RoundTrip() (RoundTripEstimate, bool) {
 	return h.stats.rtt.get()
-}
-
-// notePing records the time the next ping is sent at, under the id it will
-// carry. Only the ping loop sends pings.
-func (h *PacketHandler) notePing() {
-	h.mu.Lock()
-	id := h.packetCounter[PacketTypePing]
-	h.mu.Unlock()
-
-	h.stats.pingSent(id, time.Now())
 }
 
 // IsOpen reports whether there is a live connection to send on.
@@ -1509,6 +1593,14 @@ func (h *PacketHandler) Close() error {
 
 // closeWith closes the handler, recording cause for OnClosed.
 func (h *PacketHandler) closeWith(cause error) error {
+	h.discard.Store(true)
+
+	return h.shutdown(cause)
+}
+
+// shutdown stops I/O once. A read failure leaves the delivery queue intact;
+// closeWith also stops delivery, even if the reader closed the socket first.
+func (h *PacketHandler) shutdown(cause error) error {
 	h.lifecycleMu.Lock()
 	if h.closed.Swap(true) {
 		h.lifecycleMu.Unlock()

@@ -368,7 +368,7 @@ func (c *Client) answerInit1(h *transport.PacketHandler, data []byte) {
 	}
 	err = h.SendPacket(byte(transport.PacketTypeInit1), response, 0)
 	if err != nil {
-		c.logger.Warn("failed to send init1 response", slog.Any("error", err))
+		c.failHandshake(h, err)
 
 		return
 	}
@@ -468,8 +468,16 @@ func (c *Client) handleCommand(h *transport.PacketHandler, s string) {
 	// channellistfinished ends the server's unprompted welcome sequence. It
 	// carries no data of its own, so it is the only reliable marker.
 	if cmd.Name == "channellistfinished" {
-		c.finishViewWelcome(h)
+		c.mu.Lock()
+		if c.handler != h {
+			c.mu.Unlock()
+
+			return
+		}
+		h.WelcomeComplete()
 		c.cmdTrack.signalWelcomeComplete()
+		c.mu.Unlock()
+		c.finishViewWelcome(h)
 		c.traceWelcomeDone(h)
 
 		return
