@@ -58,12 +58,7 @@ func (c *Client) KnownClientForTest(id teamspeak.ClientID) (teamspeak.ClientEntr
 // SendVoiceEncryptedForTest sends a voice frame encrypted instead of in the
 // clear, to measure how the server treats it.
 func (c *Client) SendVoiceEncryptedForTest(data []byte, codec teamspeak.Codec) error {
-	h := c.connectedHandler()
-	if h == nil {
-		return teamspeak.ErrNotConnected
-	}
-
-	return h.SendVoicePacketEncrypted(data, byte(codec))
+	return c.SendVoiceEncrypted(data, codec)
 }
 
 // SeedVoiceCounterForTest sets the next outer id of the Voice or VoiceWhisper

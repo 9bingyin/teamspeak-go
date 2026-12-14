@@ -265,6 +265,7 @@ method (Client) SendPluginCommand(ctx context.Context, name string, data string,
 method (Client) SendPrivateMessage(ctx context.Context, clid teamspeak.ClientID, message string) error
 method (Client) SendServerMessage(ctx context.Context, message string) error
 method (*Client) SendVoice(data []byte, codec teamspeak.Codec, _ VoiceOptions) error
+method (*Client) SendVoiceEncrypted(data []byte, codec teamspeak.Codec) error
 method (*Client) SendWhisper(data []byte, targets WhisperTargets, codec teamspeak.Codec, _ VoiceOptions) error
 method (*Client) ServerCapabilities() ServerCapabilities
 method (*Client) Session() uint64
