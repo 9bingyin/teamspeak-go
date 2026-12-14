@@ -71,17 +71,7 @@ func (tc *Crypt) GetKeyNonce(
 	tc.keyMu.Lock()
 	kn, ok := tc.cachedKeys[cacheKey]
 	if !ok {
-		tmpToHash := make([]byte, hashInputMetaSize+len(tc.ivStruct))
-		if fromServer {
-			tmpToHash[0] = serverSaltByte
-		} else {
-			tmpToHash[0] = clientSaltByte
-		}
-		tmpToHash[1] = packetType & packetTypeMask
-		binary.BigEndian.PutUint32(tmpToHash[2:6], generationID)
-		copy(tmpToHash[6:], tc.ivStruct)
-
-		hash := sha256.Sum256(tmpToHash)
+		hash := keyNonceHash(tc.ivStruct, fromServer, generationID, packetType)
 		kn = KeyNonce{
 			Key:   append([]byte(nil), hash[0:keySizeBytes]...),
 			Nonce: append([]byte(nil), hash[keySizeBytes:2*keySizeBytes]...),
@@ -99,6 +89,42 @@ func (tc *Crypt) GetKeyNonce(
 	key[1] ^= packetIDBytes[1]
 
 	return key, kn.Nonce
+}
+
+func keyNonceHash(iv []byte, fromServer bool, generationID uint32, packetType byte) [sha256.Size]byte {
+	input := make([]byte, hashInputMetaSize+len(iv))
+	input[0] = clientSaltByte
+	if fromServer {
+		input[0] = serverSaltByte
+	}
+	input[1] = packetType & packetTypeMask
+	binary.BigEndian.PutUint32(input[2:6], generationID)
+	copy(input[hashInputMetaSize:], iv)
+
+	hash := sha256.Sum256(input)
+	clear(input)
+
+	return hash
+}
+
+const myTeamSpeakChallengeSuffix = "MyTeamSpeakID"
+
+// MyTeamSpeakChallenge returns the account-signing message without exposing the
+// session IV. It uses the server-direction type 8 derivation at generation zero.
+func (tc *Crypt) MyTeamSpeakChallenge() ([sha256.Size + len(myTeamSpeakChallengeSuffix)]byte, bool) {
+	var message [sha256.Size + len(myTeamSpeakChallengeSuffix)]byte
+	tc.keyMu.Lock()
+	defer tc.keyMu.Unlock()
+
+	if !tc.InitComplete() || (len(tc.ivStruct) != 20 && len(tc.ivStruct) != 64) {
+		return message, false
+	}
+	hash := keyNonceHash(tc.ivStruct, true, 0, init1PacketType)
+	copy(message[:sha256.Size], hash[:])
+	copy(message[sha256.Size:], myTeamSpeakChallengeSuffix)
+	clear(hash[:])
+
+	return message, true
 }
 
 var init1MAC = []byte("TS3INIT1")

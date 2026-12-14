@@ -58,6 +58,7 @@ func WithEventMiddleware(mw ...EventMiddleware) Option
 func WithLineMiddleware(mw ...LineMiddleware) Option
 func WithLogger(logger *slog.Logger) Option
 func WithMetaData(data string) Option
+func WithMyTeamSpeak(identity MyTeamSpeakIdentity) Option
 func WithNicknameLookup() Option
 func WithPacketConn(pc net.PacketConn) Option
 func WithPrivilegeKey(key string) Option
@@ -343,6 +344,15 @@ field HandshakeDoneInfo.Attempt int
 field HandshakeDoneInfo.Reconnect bool
 type KickedEvent = teamspeak.KickedEvent
 type LineMiddleware = teamspeak.LineMiddleware
+type MyTeamSpeakIdentity struct
+field MyTeamSpeakIdentity.ID []byte
+field MyTeamSpeakIdentity.PublicKey []byte
+field MyTeamSpeakIdentity.PrivateKey []byte "json:\"-\""
+field MyTeamSpeakIdentity.PublicSignature []byte
+field MyTeamSpeakIdentity.CreationTime uint64
+method (MyTeamSpeakIdentity) GoString() string
+method (MyTeamSpeakIdentity) LogValue() slog.Value
+method (MyTeamSpeakIdentity) String() string
 type NotificationEvent = teamspeak.NotificationEvent
 type Option interface
 sealed Option
