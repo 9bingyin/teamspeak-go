@@ -9,8 +9,9 @@ import (
 	"github.com/honeybbq/teamspeak-go/internal/transport"
 )
 
-// ErrConnectionTimeout reports a connection the server stopped answering:
-// nothing arrived, or a packet went unacknowledged, for a minute.
+// ErrConnectionTimeout reports that the server stopped answering, left a
+// command unacknowledged, or failed to complete the handshake or welcome
+// in time. See WithConnectionTimeouts.
 var ErrConnectionTimeout = transport.ErrTimedOut
 
 // ErrConnectionStalled reports a connection ended because a command packet
@@ -20,10 +21,8 @@ var ErrConnectionTimeout = transport.ErrTimedOut
 // reconnect starts from a consistent state.
 var ErrConnectionStalled = transport.ErrCommandStalled
 
-// ErrHandshake reports a connection attempt whose handshake failed: the server
-// sent a step the client could not use — malformed, out of range, or failing
-// verification — so the attempt ended there. Connect returns an error wrapping
-// it, with the step's own error alongside.
+// ErrHandshake reports that the client could not process or send a handshake
+// step. Connect wraps both ErrHandshake and the step's own error.
 var ErrHandshake = errors.New("TeamSpeak handshake failed")
 
 // ErrPuzzleTooHard reports a connection attempt whose server asked for more

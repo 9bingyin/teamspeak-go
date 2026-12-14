@@ -887,9 +887,9 @@ func TestHandlerCheckResends_IdleTimeout_ClosesHandler(t *testing.T) {
 	h.OnClosed = func(err error) { closed <- err }
 	_ = readPacket(t, serverConn)
 
-	// Simulate idle timeout: set lastMessageReceived to a distant past.
+	// Simulate an idle timeout.
 	h.mu.Lock()
-	h.lastMessageReceived = time.Now().Add(-(PacketTimeout + time.Second))
+	h.lastResponse = time.Now().Add(-(PacketTimeout + time.Second))
 	h.mu.Unlock()
 
 	h.checkResends()

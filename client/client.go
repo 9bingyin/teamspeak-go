@@ -36,8 +36,8 @@ var (
 		teamspeak.ErrNotConnected)
 )
 
-// reconnectAttemptTimeout bounds each reconnection attempt.
-const reconnectAttemptTimeout = 30 * time.Second
+// defaultReconnectTimeout bounds each automatic reconnection attempt.
+const defaultReconnectTimeout = 30 * time.Second
 
 // resolveTimeout bounds address resolution, the default chain or a
 // WithResolver one, which falls back to the address as given rather than
@@ -190,11 +190,16 @@ type Client struct {
 	// packetConn, when set, replaces the UDP socket the transport would
 	// otherwise dial. It is the seam for proxies, tunnels and tests.
 	packetConn net.PacketConn
+	// An attempt cancelled before opening the socket must not hide the
+	// last handler that actually used it from the next Connect.
+	packetOwner *transport.PacketHandler
 	// clientInitOptions is behind a pointer so that even a Client value
 	// printed field by field shows an address, not the password hashes.
 	clientInitOptions *clientInitOptions
 	// reconnectOptions is nil unless WithReconnect turned reconnection on.
 	reconnectOptions *ReconnectOptions
+	responseTimeout  time.Duration
+	reconnectTimeout time.Duration
 	// reconnecting guards against competing retry loops after two failures in
 	// quick succession.
 	reconnecting bool
@@ -353,6 +358,16 @@ func New(id *identity.Identity, addr, nickname string, options ...Option) (*Clie
 	if err != nil {
 		return nil, err
 	}
+	if c.responseTimeout == 0 {
+		c.responseTimeout = transport.PacketTimeout
+	}
+	if c.reconnectTimeout == 0 {
+		c.reconnectTimeout = defaultReconnectTimeout
+	}
+	if c.responseTimeout < 3*transport.PingInterval || c.reconnectTimeout < 0 {
+		return nil, fmt.Errorf("%w: response timeout must be at least %s and reconnect timeout cannot be negative",
+			ErrInvalidConfig, 3*transport.PingInterval)
+	}
 	if c.reconnectOptions != nil {
 		err = c.reconnectOptions.Backoff.Validate()
 		if err != nil {
@@ -396,7 +411,10 @@ func WithLogger(logger *slog.Logger) Option {
 // through a proxy or tunnel, or to drive the client from something that is not
 // a real socket. pc must deliver whole datagrams, one per Read, and honour
 // SetReadDeadline: closing a connection sets pc's read deadline to stop its
-// reader, and the next Connect clears it. pc itself is never closed.
+// reader, and the next Connect clears it after outstanding writes finish.
+// pc itself is never closed. The caller must bound WriteTo (for example
+// with a write deadline). Cancellation ends Connect but cannot interrupt
+// a blocked WriteTo or let another session reuse pc until it returns.
 //
 // ReadFrom must report the server's address as each datagram's source:
 // datagrams from any other source are dropped, so another peer that can reach
@@ -408,6 +426,22 @@ func WithLogger(logger *slog.Logger) Option {
 func WithPacketConn(pc net.PacketConn) Option {
 	return optionFunc(func(c *Client) {
 		c.packetConn = pc
+	})
+}
+
+// WithConnectionTimeouts sets the time allowed without a round-trip response
+// and the limit on each automatic reconnect attempt, including resolution.
+// Zero keeps the respective default (60s and 30s). The response
+// timeout must allow at least three keepalive intervals (15 seconds). It also
+// bounds the initial exchange after opening the socket, the welcome sequence
+// after initserver, and the wait for a command acknowledgement, separately.
+//
+// Connect still respects its caller's context. This option neither enables
+// reconnection nor changes the delay between attempts; see WithReconnect.
+func WithConnectionTimeouts(response, reconnectAttempt time.Duration) Option {
+	return optionFunc(func(c *Client) {
+		c.responseTimeout = response
+		c.reconnectTimeout = reconnectAttempt
 	})
 }
 
@@ -807,7 +841,6 @@ func (c *Client) start(
 
 	// The handler resetForConnectLocked wires up reconnects on its own context:
 	// a reconnection outlives the Connect that started the session.
-	previous := c.handler
 	finalAddr := c.resetForConnectLocked() //nolint:contextcheck // see above
 	attempt := c.attempt
 	attempt.begin(number, !fromCaller)
@@ -818,7 +851,7 @@ func (c *Client) start(
 	packetConn := c.packetConn
 	c.mu.Unlock()
 
-	err = c.resolveAndOpen(ctx, attempt, stamp, previous, handler, packetConn, finalAddr)
+	err = c.resolveAndOpen(ctx, attempt, stamp, handler, packetConn, finalAddr)
 	if err != nil {
 		// Without this the client stays in StatusConnecting and every later
 		// Connect fails with ErrAlreadyConnected.
@@ -841,7 +874,7 @@ func (c *Client) start(
 // the trace milestones of both.
 func (c *Client) resolveAndOpen(
 	ctx context.Context, attempt *connectAttempt, stamp attemptStamp,
-	previous, handler *transport.PacketHandler, packetConn net.PacketConn, finalAddr string,
+	handler *transport.PacketHandler, packetConn net.PacketConn, finalAddr string,
 ) error {
 	c.traceResolveStart(stamp)
 	resolveBegan := time.Now()
@@ -859,7 +892,14 @@ func (c *Client) resolveAndOpen(
 		// ConnectDone comes from the transport, once the connection is
 		// attached and before the first handshake packet goes out.
 		handler.OnOpen = func(localAddr string) { c.traceConnectDone(attempt, stamp, targetAddr, localAddr) }
-		err = open(ctx, previous, handler, packetConn, targetAddr)
+		// Connect cannot select on ctx until Start returns from its first
+		// write. Close only this attempt, never a session it already made.
+		stop := context.AfterFunc(ctx, func() { c.failConnection(handler, ctx.Err()) })
+		defer stop()
+		if packetConn == nil {
+			return handler.Connect(ctx, targetAddr)
+		}
+		err = c.startOnPacketConn(ctx, handler, packetConn, targetAddr)
 	}
 
 	return err
@@ -887,39 +927,41 @@ func (c *Client) mayStartLocked(ctx context.Context, fromCaller bool) error {
 	return nil
 }
 
-// open starts handler on the caller's PacketConn, if there is one, or on a
-// socket dialled to targetAddr.
-func open(
-	ctx context.Context, previous, handler *transport.PacketHandler, packetConn net.PacketConn, targetAddr string,
+// A caller-owned socket must have only one reader, even if intervening
+// attempts were cancelled during resolution or while waiting for that reader.
+func (c *Client) startOnPacketConn(
+	ctx context.Context, handler *transport.PacketHandler, pc net.PacketConn, targetAddr string,
 ) error {
-	if packetConn != nil {
-		return startOnPacketConn(ctx, previous, handler, packetConn, targetAddr)
-	}
-
-	return handler.Connect(ctx, targetAddr)
-}
-
-// startOnPacketConn starts handler on the caller's PacketConn, sending to
-// targetAddr. The PacketConn outlives each connection, so the previous
-// handler's reader must have stopped first: two readers would split the
-// datagrams between them.
-func startOnPacketConn(
-	ctx context.Context, previous, handler *transport.PacketHandler, packetConn net.PacketConn, targetAddr string,
-) error {
-	if previous != nil {
-		err := previous.WaitReaderStopped(ctx)
-		if err != nil {
-			return err
-		}
-	}
-	// The adapter needs the peer address to send to; resolve it the same way
-	// the dialling path would, without opening a socket.
 	remote, err := resolveUDPAddr(ctx, targetAddr)
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	if c.handler != handler {
+		c.mu.Unlock()
 
-	return handler.Start(transport.NewPacketConnAdapter(packetConn, remote))
+		return net.ErrClosed
+	}
+	previous := c.packetOwner
+	c.mu.Unlock()
+	if previous != nil {
+		if err := previous.WaitReaderStopped(ctx); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.handler != handler || c.status != StatusConnecting {
+		c.mu.Unlock()
+
+		return net.ErrClosed
+	}
+	c.packetOwner = handler
+	c.mu.Unlock()
+
+	return handler.StartPacketConn(pc, remote)
 }
 
 // resolveUDPAddr resolves host:port, bounded by ctx.
@@ -1045,6 +1087,7 @@ func (c *Client) resolveConnectTarget(
 // later Connect already replaced cannot tear down the new connection.
 func (c *Client) newHandler() *transport.PacketHandler {
 	h := transport.NewPacketHandler(crypto.NewCrypt(c.identity), c.logger)
+	h.ResponseTimeout = c.responseTimeout
 	h.OnPacket = func(p *transport.Packet) {
 		c.handlePacket(h, p)
 	}
@@ -1285,7 +1328,7 @@ func (c *Client) scheduleReconnect(connErr error, verdict *retryVerdict) {
 func (c *Client) runConnect(attempt int) error {
 	stopCtx, stopCancel := contextUntil(context.Background(), c.stopChan())
 	defer stopCancel()
-	ctx, cancel := context.WithTimeout(stopCtx, reconnectAttemptTimeout)
+	ctx, cancel := context.WithTimeout(stopCtx, c.reconnectTimeout)
 	defer cancel()
 
 	return c.connect(ctx, false, attempt)

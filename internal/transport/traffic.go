@@ -163,14 +163,18 @@ func (s *connStats) pingSent(id uint16, at time.Time) {
 }
 
 // pongReceived completes the round trip of the ping a pong acknowledges.
-func (s *connStats) pongReceived(id uint16, at time.Time) {
+func (s *connStats) pongReceived(id uint16, at time.Time) time.Time {
 	s.mu.Lock()
 	sent, ok := s.pings[id]
 	delete(s.pings, id)
 	s.mu.Unlock()
-	if ok {
+	if ok && !at.Before(sent) {
 		s.rtt.add(at.Sub(sent))
+
+		return sent
 	}
+
+	return time.Time{}
 }
 
 // roundTripSamples is how many recent samples the estimate covers.

@@ -225,7 +225,7 @@ func (c *Client) sendClientInit(h *transport.PacketHandler) {
 	cmd := c.buildClientInitCommand(h.TsCrypt, authFields...)
 	err = h.SendPacket(byte(transport.PacketTypeCommand), []byte(cmd), 0)
 	if err != nil {
-		c.logger.Warn("failed to send clientinit", slog.Any("error", err))
+		c.failHandshake(h, err)
 	}
 }
 
