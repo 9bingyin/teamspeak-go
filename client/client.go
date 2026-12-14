@@ -110,6 +110,7 @@ type clientInitOptions struct {
 	// connection succeeds, so a reconnection does not present a spent key.
 	privilegeKey string
 	metaData     string
+	myTeamSpeak  *myTeamSpeakOption
 	// version is held by value, so changing the caller's copy afterwards has
 	// no effect.
 	version versions.ClientVersion
@@ -342,6 +343,10 @@ func New(id *identity.Identity, addr, nickname string, options ...Option) (*Clie
 
 	for _, opt := range options {
 		opt.apply(c)
+	}
+
+	if o := c.clientInitOptions.myTeamSpeak; o != nil && o.account == nil {
+		return nil, fmt.Errorf("%w: invalid myTeamSpeak identity", ErrInvalidConfig)
 	}
 
 	err := validateClientVersion(c.clientInitOptions.version)

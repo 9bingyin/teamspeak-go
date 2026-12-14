@@ -211,14 +211,25 @@ func parseAssignedClientID(initserver map[string]string) (teamspeak.ClientID, er
 }
 
 func (c *Client) sendClientInit(h *transport.PacketHandler) {
-	cmd := c.buildClientInitCommand(h.TsCrypt)
-	err := h.SendPacket(byte(transport.PacketTypeCommand), []byte(cmd), 0)
+	var authFields [][2]string
+	var err error
+	if o := c.clientInitOptions.myTeamSpeak; o != nil {
+		authFields, err = o.account.clientInitFields(h.TsCrypt)
+		if err != nil {
+			c.failHandshake(h, err)
+
+			return
+		}
+	}
+
+	cmd := c.buildClientInitCommand(h.TsCrypt, authFields...)
+	err = h.SendPacket(byte(transport.PacketTypeCommand), []byte(cmd), 0)
 	if err != nil {
 		c.logger.Warn("failed to send clientinit", slog.Any("error", err))
 	}
 }
 
-func (c *Client) buildClientInitCommand(tc *crypto.Crypt) string {
+func (c *Client) buildClientInitCommand(tc *crypto.Crypt, authFields ...[2]string) string {
 	pubKeyBase64 := tc.Identity.PublicKey()
 	// HWID matches TS3 client UID format: base64(SHA1(publicKeyBase64))
 	hwidSum := sha1.Sum([]byte(pubKeyBase64)) //nolint:gosec
@@ -228,7 +239,7 @@ func (c *Client) buildClientInitCommand(tc *crypto.Crypt) string {
 	nickname := c.requestedNickname
 	c.mu.Unlock()
 
-	return wire.BuildCommandOrdered("clientinit", [][2]string{
+	params := [][2]string{
 		{"client_nickname", nickname},
 		{"client_version", opts.version.Version},
 		{"client_platform", opts.version.Platform},
@@ -243,7 +254,8 @@ func (c *Client) buildClientInitCommand(tc *crypto.Crypt) string {
 		{"client_nickname_phonetic", ""},
 		{"client_default_token", opts.privilegeKey},
 		{"hwid", hwid},
-	})
+	}
+	return wire.BuildCommandOrdered("clientinit", append(params, authFields...))
 }
 
 // defaultClientVersion is what clientinit sends unless WithVersion says
