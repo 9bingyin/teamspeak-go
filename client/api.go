@@ -45,6 +45,18 @@ func (c *Client) SendVoice(data []byte, codec teamspeak.Codec, _ VoiceOptions) e
 	return notConnected(h.SendVoicePacket(data, byte(codec)))
 }
 
+// SendVoiceEncrypted is SendVoice with session encryption from the client
+// to the server. It also encrypts the empty frame ending speech. The server
+// decides how it relays voice to listeners; this is not end-to-end encryption.
+func (c *Client) SendVoiceEncrypted(data []byte, codec teamspeak.Codec) error {
+	h := c.connectedHandler()
+	if h == nil {
+		return teamspeak.ErrNotConnected
+	}
+
+	return notConnected(h.SendVoicePacketEncrypted(data, byte(codec)))
+}
+
 // notConnected reports a send the transport refused for having no open
 // connection as teamspeak.ErrNotConnected.
 func notConnected(err error) error {

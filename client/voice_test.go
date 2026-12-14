@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	teamspeak "github.com/honeybbq/teamspeak-go"
+	"github.com/honeybbq/teamspeak-go/internal/crypto"
 	"github.com/honeybbq/teamspeak-go/internal/transport"
 )
 
@@ -91,6 +93,52 @@ func newVoiceTestClientWithPipe(t *testing.T) (*Client, *pipePair) {
 	_ = readFromPipe(t, server) // Init1 from Start
 
 	return c, server
+}
+
+func TestSendVoiceEncrypted(t *testing.T) {
+	c, peer := newVoiceTestClientWithPipe(t)
+	c.SeedVoiceCounterForTest(false, 65534, 0)
+	oversize := make([]byte, MaxVoiceFrameSize+1)
+	if err := c.SendVoiceEncrypted(oversize, teamspeak.CodecOpusVoice); !errors.Is(err, ErrVoiceFrameTooLarge) {
+		t.Fatalf("oversized frame: %v", err)
+	}
+
+	for i, frame := range []struct {
+		codec teamspeak.Codec
+		data  []byte
+	}{
+		{teamspeak.CodecOpusVoice, []byte{0xf8, 0xff, 0xfe}},
+		{teamspeak.CodecOpusVoice, bytes.Repeat([]byte{0x63}, MaxVoiceFrameSize)},
+		{teamspeak.CodecOpusVoice, nil},
+		{teamspeak.CodecOpusMusic, []byte{0xfc, 0xff, 0xfe}},
+	} {
+		if err := c.SendVoiceEncrypted(frame.data, frame.codec); err != nil {
+			t.Fatal(err)
+		}
+		pkt := readFromPipe(t, peer)
+		id, gen := uint16(65534+i), uint32((65534+i)>>16)
+		if len(pkt) != len(frame.data)+16 || pkt[12] != byte(transport.PacketTypeVoice) || binary.BigEndian.Uint16(pkt[8:10]) != id {
+			t.Fatalf("frame %d: unexpected header or size: %x", i, pkt)
+		}
+
+		key, nonce := c.handler.TsCrypt.GetKeyNonce(false, id, gen, byte(transport.PacketTypeVoice), false)
+		eax, err := crypto.NewEAX(key)
+		crypto.ReleaseKeyBuffer(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := eax.Decrypt(nonce, pkt[8:13], pkt[13:], pkt[:8])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.BigEndian.Uint16(data) != id || data[2] != byte(frame.codec) || !bytes.Equal(data[3:], frame.data) {
+			t.Fatalf("frame %d: unexpected decrypted payload: %x", i, data)
+		}
+		pkt[13] ^= 1
+		if _, err := eax.Decrypt(nonce, pkt[8:13], pkt[13:], pkt[:8]); err == nil {
+			t.Fatal("accepted a modified voice packet")
+		}
+	}
 }
 
 func TestSendVoice_MaxFrameSizeAndEmptyFrame(t *testing.T) {
