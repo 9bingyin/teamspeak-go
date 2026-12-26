@@ -63,9 +63,9 @@ func (o *myTeamSpeakOption) apply(c *Client) { c.clientInitOptions.myTeamSpeak =
 var errMyTeamSpeakChallenge = errors.New("myTeamSpeak authentication requires a supported session IV")
 
 type myTeamSpeakAccount struct {
+	fields     [5][2]string
 	privateKey [scalar.ScalarSize]byte
 	publicKey  [ed25519.PublicKeySize]byte
-	fields     [5][2]string
 }
 
 func newMyTeamSpeakAccount(id MyTeamSpeakIdentity) *myTeamSpeakAccount {
@@ -87,6 +87,7 @@ func newMyTeamSpeakAccount(id MyTeamSpeakIdentity) *myTeamSpeakAccount {
 	}
 
 	encode := base64.StdEncoding.EncodeToString
+
 	return &myTeamSpeakAccount{
 		privateKey: [scalar.ScalarSize]byte(id.PrivateKey),
 		publicKey:  pub,
@@ -146,5 +147,6 @@ func myTeamSpeakBasepoint(s *scalar.Scalar) curve.CompressedEdwardsY {
 	p.MulBasepoint(curve.ED25519_BASEPOINT_TABLE, s)
 	var compressed curve.CompressedEdwardsY
 	compressed.SetEdwardsPoint(&p)
+
 	return compressed
 }

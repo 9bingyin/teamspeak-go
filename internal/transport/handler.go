@@ -155,14 +155,10 @@ type pooledBuffer struct {
 // next id and generation for their type, resends commands until they are
 // acknowledged, and delivers received packets in order through OnPacket.
 type PacketHandler struct {
-	// ResponseTimeout defaults to PacketTimeout; override it before Start.
-	ResponseTimeout time.Duration
 	// Until the welcome completes, lastResponse is the start of the current
 	// setup phase: pongs cannot finish a handshake or deliver the channel list.
 	lastResponse time.Time
-	ready        bool
 	lastWriteErr error
-	writeErrMu   sync.Mutex
 	conn         io.ReadWriteCloser
 	// stats is what the connection has measured of itself.
 	stats *connStats
@@ -203,6 +199,9 @@ type PacketHandler struct {
 	// processDone is closed when the process loop has returned: nothing is
 	// delivered through OnPacket after it, and OnClosed waits for it.
 	processDone chan struct{}
+	// ResponseTimeout defaults to PacketTimeout; override it before Start.
+	ResponseTimeout time.Duration
+	writeErrMu      sync.Mutex
 	// commandSendMu keeps the fragments of one command, and the packets of
 	// concurrent commands, from taking each other's ids: a command's packet ids
 	// are consecutive on the wire, or the server reassembles garbage.
@@ -221,6 +220,7 @@ type PacketHandler struct {
 	// commandLowQueue. Guarded by mu.
 	queuedBytes   int
 	packetCounter [9]uint16
+	ready         bool
 	// clientID is written once the server assigns it and read on every send.
 	clientID atomic.Uint32
 	// clientEkID is the id of the last Command sent with the dummy key, or -1.
@@ -520,9 +520,11 @@ func (h *PacketHandler) sendPacket(pType byte, data []byte, flags byte, dummy bo
 		})
 	case PacketTypePing:
 		h.stats.pingSent(pID, now)
+	case PacketTypeVoice, PacketTypeVoiceWhisper, PacketTypePong, PacketTypeAck, PacketTypeAckLow:
+		// These packets do not expect a reply.
 	}
 
-	_, err = h.write(final[:tagSize+headerSize+len(ciphertext)])
+	err = h.write(final[:tagSize+headerSize+len(ciphertext)])
 	if err != nil && pType == byte(PacketTypePing) {
 		h.stats.mu.Lock()
 		delete(h.stats.pings, pID)
@@ -1286,7 +1288,7 @@ func (h *PacketHandler) checkResends() {
 		h.resendCh <- due
 	}
 	h.mu.Unlock()
-	if closeErr == ErrTimedOut {
+	if errors.Is(closeErr, ErrTimedOut) {
 		h.writeErrMu.Lock()
 		if h.lastWriteErr != nil {
 			closeErr = fmt.Errorf("%w: %w", closeErr, h.lastWriteErr)
@@ -1329,7 +1331,7 @@ func (h *PacketHandler) doResend(rp *resendPacket) {
 	copy(final[0:8], tag)
 	copy(final[8:13], header)
 	copy(final[13:], ciphertext)
-	_, err := h.write(final)
+	err := h.write(final)
 	if err != nil && !h.closed.Load() {
 		h.logger.Warn("resend write failed", slog.Any("error", err))
 	}
@@ -1402,7 +1404,7 @@ func (h *PacketHandler) sendVoice(data []byte, codec byte, encrypt bool) error {
 		return err
 	}
 
-	_, err = h.write(final[:tagSize+headerSize+payloadLen])
+	err = h.write(final[:tagSize+headerSize+payloadLen])
 
 	putPooledBytes(&bufPool, final)
 	putPooledBytes(&voicePayloadPool, voicePayload)
@@ -1529,9 +1531,7 @@ func (h *PacketHandler) sendWhisperPayload(payload []byte, flags byte) error {
 	copy(final[8:13], p.BuildC2SHeader())
 	copy(final[13:], payload)
 
-	_, err := h.write(final)
-
-	return err
+	return h.write(final)
 }
 
 func (h *PacketHandler) checkWhisper(clients []uint16, channels []uint64) error {
@@ -1551,20 +1551,20 @@ func (h *PacketHandler) checkWhisper(clients []uint16, channels []uint64) error 
 
 // write sends one datagram on the connection and counts it, whether it is the
 // first send of a packet or a resend.
-func (h *PacketHandler) write(datagram []byte) (int, error) {
+func (h *PacketHandler) write(datagram []byte) error {
 	if h.closed.Load() {
-		return 0, ErrNotOpen
+		return ErrNotOpen
 	}
 	if len(datagram) > typeByteOffset {
 		h.stats.traffic.recordSent(PacketType(datagram[typeByteOffset]&0x0f), len(datagram), time.Now())
 	}
 
-	n, err := h.conn.Write(datagram)
+	_, err := h.conn.Write(datagram)
 	h.writeErrMu.Lock()
 	h.lastWriteErr = err
 	h.writeErrMu.Unlock()
 
-	return n, err
+	return err
 }
 
 // Traffic returns what the connection has carried so far, per class.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -21,9 +22,10 @@ import (
 type recoveryConn struct {
 	net.PacketConn
 	*testConn
+
 	remote     atomic.Pointer[net.UDPAddr]
-	failWrites atomic.Bool
 	ping       []byte
+	failWrites atomic.Bool
 	voices     int
 }
 
@@ -33,8 +35,10 @@ func (p *recoveryConn) Close() error        { panic("closed the caller's socket"
 func (p *recoveryConn) SetReadDeadline(d time.Time) error {
 	if d.IsZero() {
 		p.testConn = newTestConn()
+
 		return nil
 	}
+
 	return p.testConn.Close()
 }
 
@@ -43,6 +47,7 @@ func (p *recoveryConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+
 	return n, p.remote.Load(), nil
 }
 
@@ -52,12 +57,19 @@ func (p *recoveryConn) WriteTo(b []byte, remote net.Addr) (int, error) {
 	}
 	switch transport.PacketType(b[12] & 0xf) {
 	case transport.PacketTypeInit1:
-		p.remote.Store(remote.(*net.UDPAddr))
+		addr, ok := remote.(*net.UDPAddr)
+		if !ok {
+			return 0, net.InvalidAddrError("expected a UDP address")
+		}
+		p.remote.Store(addr)
 	case transport.PacketTypePing:
 		p.ping = append([]byte(nil), b[8:10]...)
 	case transport.PacketTypeVoice:
 		p.voices++
+	case transport.PacketTypeVoiceWhisper, transport.PacketTypeCommand, transport.PacketTypeCommandLow,
+		transport.PacketTypePong, transport.PacketTypeAck, transport.PacketTypeAckLow:
 	}
+
 	return len(b), nil
 }
 
@@ -72,13 +84,15 @@ func startRecovery(t *testing.T, opts ...Option) (*Client, *recoveryConn, <-chan
 	t.Helper()
 	p := &recoveryConn{}
 	defaults := []Option{WithPacketConn(p), WithResolver(fixedResolver(unitTestServerAddr))}
-	c := mustNew(t, mustIdentity(t), "TestBot", append(defaults, opts...)...)
+	c := mustNew(t, mustIdentity(t), "TestBot", slices.Concat(defaults, opts)...)
+	t.Cleanup(func() { _ = c.Disconnect(context.Background()) })
 	result := make(chan error, 1)
 	go func() { result <- c.Connect(t.Context()) }()
 	synctest.Wait()
 	if p.remote.Load() == nil {
 		t.Fatal("no initial handshake packet")
 	}
+
 	return c, p, result
 }
 
@@ -87,7 +101,6 @@ func TestHandshakeWriteFailure(t *testing.T) {
 		t.Run(step, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, p, result := startRecovery(t)
-				defer c.Disconnect(t.Context())
 				p.failWrites.Store(true)
 				h := c.currentHandler()
 				if step == "clientinit" {
@@ -120,6 +133,7 @@ func finishRecovery(t *testing.T, c *Client, welcome bool) *transport.PacketHand
 		c.handleCommand(h, "channellistfinished")
 	}
 	synctest.Wait()
+
 	return h
 }
 
@@ -128,41 +142,19 @@ func TestRecoveryHealth(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, p, result := startRecovery(t, WithConnectionTimeouts(16*time.Second, 11*time.Second))
-				defer c.Disconnect(t.Context())
 				var cause error
 				c.OnDisconnected(func(e DisconnectedEvent) { cause = e.Err })
 				h := finishRecovery(t, c, mode != "welcome")
-				if err := <-result; err != nil {
+				err := <-result
+				if err != nil {
 					t.Fatal(err)
 				}
-				for i := range 4 {
-					p.failWrites.Store(mode == "write errors" || mode == "jitter" && i == 0)
-					time.Sleep(transport.PingInterval)
-					synctest.Wait()
-					if !h.IsOpen() {
-						if i < 3 {
-							t.Fatalf("premature disconnect at ping %d", i+1)
-						}
-						break
-					}
-					switch mode {
-					case "one-way", "write errors":
-						p.deliver(h, transport.PacketTypePing, nil)
-						p.deliver(h, transport.PacketTypePong, []byte{0xff, 0xff})
-					case "welcome", "quiet", "jitter":
-						if mode != "jitter" || i >= 2 {
-							p.deliver(h, transport.PacketTypePong, p.ping)
-						}
-					case "delayed pong":
-						if i == 2 {
-							p.deliver(h, transport.PacketTypePong, []byte{0, 0})
-						}
-					}
-				}
+				simulateRecoveryPings(t, p, h, mode)
 				if mode == "quiet" || mode == "jitter" {
 					if c.Status() != StatusConnected {
 						t.Fatalf("quiet session dropped: %v", cause)
 					}
+
 					return
 				}
 				if c.Status() != StatusDisconnected || !errors.Is(cause, ErrConnectionTimeout) {
@@ -176,12 +168,41 @@ func TestRecoveryHealth(t *testing.T) {
 	}
 }
 
+func simulateRecoveryPings(t *testing.T, p *recoveryConn, h *transport.PacketHandler, mode string) {
+	t.Helper()
+	for i := range 4 {
+		p.failWrites.Store(mode == "write errors" || mode == "jitter" && i == 0)
+		time.Sleep(transport.PingInterval)
+		synctest.Wait()
+		if !h.IsOpen() {
+			if i < 3 {
+				t.Fatalf("premature disconnect at ping %d", i+1)
+			}
+
+			return
+		}
+		switch mode {
+		case "one-way", "write errors":
+			p.deliver(h, transport.PacketTypePing, nil)
+			p.deliver(h, transport.PacketTypePong, []byte{0xff, 0xff})
+		case "welcome", "quiet", "jitter":
+			if mode != "jitter" || i >= 2 {
+				p.deliver(h, transport.PacketTypePong, p.ping)
+			}
+		case "delayed pong":
+			if i == 2 {
+				p.deliver(h, transport.PacketTypePong, []byte{0, 0})
+			}
+		}
+	}
+}
+
 func TestDefaultHealthRequiresReplies(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, p, result := startRecovery(t)
-		defer c.Disconnect(t.Context())
 		h := finishRecovery(t, c, true)
-		if err := <-result; err != nil {
+		err := <-result
+		if err != nil {
 			t.Fatal(err)
 		}
 		for range 12 {
@@ -203,7 +224,8 @@ func TestDefaultHealthRequiresReplies(t *testing.T) {
 
 func TestConnectionTimeouts(t *testing.T) {
 	for _, o := range []Option{WithConnectionTimeouts(10*time.Second, 0), WithConnectionTimeouts(0, -1)} {
-		if _, err := New(mustIdentity(t), unitTestServerAddr, "bot", o); !errors.Is(err, ErrInvalidConfig) {
+		_, err := New(mustIdentity(t), unitTestServerAddr, "bot", o)
+		if !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("invalid timeout: %v", err)
 		}
 	}
@@ -213,9 +235,9 @@ func TestConnectionTimeouts(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		c, _, result := startRecovery(t, WithConnectionTimeouts(15*time.Second, 10*time.Second))
-		defer c.Disconnect(t.Context())
-		if err := <-result; !errors.Is(err, ErrConnectionTimeout) || time.Since(start) != 15*time.Second {
+		_, _, result := startRecovery(t, WithConnectionTimeouts(15*time.Second, 10*time.Second))
+		err := <-result
+		if !errors.Is(err, ErrConnectionTimeout) || time.Since(start) != 15*time.Second {
 			t.Fatalf("silent Connect returned %v after %s", err, time.Since(start))
 		}
 	})
@@ -225,28 +247,33 @@ type recoveryResolver struct{ calls int }
 
 func (r *recoveryResolver) Resolve(context.Context, string) ([]ResolvedAddr, error) {
 	r.calls++
+
 	return []ResolvedAddr{{Addr: fmt.Sprintf("127.0.0.1:%d", r.calls)}}, nil
 }
 
 func retryEveryTwoSeconds() Option {
-	return WithReconnect(ReconnectOptions{Backoff: BackoffPolicy{InitialDelay: 2 * time.Second, MaxDelay: 2 * time.Second, Jitter: -1}})
+	return WithReconnect(ReconnectOptions{Backoff: BackoffPolicy{
+		InitialDelay: 2 * time.Second, MaxDelay: 2 * time.Second, Jitter: -1,
+	}})
 }
 
 func TestRecoveryRetriesAndVoice(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := new(recoveryResolver)
-		c, p, result := startRecovery(t, WithResolver(r), WithConnectionTimeouts(16*time.Second, 11*time.Second), retryEveryTwoSeconds())
-		defer c.Disconnect(t.Context())
+		c, p, result := startRecovery(t, WithResolver(r),
+			WithConnectionTimeouts(16*time.Second, 11*time.Second), retryEveryTwoSeconds())
 		receiver := newReceiver(t, c, 2)
 		var drops []DisconnectedEvent
 		c.OnDisconnected(func(e DisconnectedEvent) { drops = append(drops, e) })
 		old := finishRecovery(t, c, true)
-		if err := <-result; err != nil {
+		err := <-result
+		if err != nil {
 			t.Fatal(err)
 		}
 		close(p.buf)
 		synctest.Wait()
-		if c.Status() != StatusDisconnected || len(drops) != 1 || !errors.Is(drops[0].Err, io.EOF) || !drops[0].WillReconnect {
+		if c.Status() != StatusDisconnected || len(drops) != 1 ||
+			!errors.Is(drops[0].Err, io.EOF) || !drops[0].WillReconnect {
 			t.Fatalf("unexpected read failure outcome: %v %+v", c.Status(), drops)
 		}
 		for attempt := 1; attempt <= 3; attempt++ {
@@ -260,7 +287,8 @@ func TestRecoveryRetriesAndVoice(t *testing.T) {
 			}
 			time.Sleep(11 * time.Second)
 			synctest.Wait()
-			if len(drops) != attempt+1 || !errors.Is(drops[attempt].Err, context.DeadlineExceeded) || !drops[attempt].WillReconnect {
+			if len(drops) != attempt+1 ||
+				!errors.Is(drops[attempt].Err, context.DeadlineExceeded) || !drops[attempt].WillReconnect {
 				t.Fatalf("retry %d did not time out: %+v", attempt, drops)
 			}
 		}
@@ -269,10 +297,12 @@ func TestRecoveryRetriesAndVoice(t *testing.T) {
 		old.OnPacket(serverVoice(1, 42, 4, false, []byte{1}))
 		p.deliver(h, transport.PacketTypeVoice, serverVoice(2, 42, 4, false, []byte{2}).Data)
 		var packet VoicePacket
-		if !receiver.TryRead(&packet) || packet.Session != 2 || packet.Session != c.Session() || len(packet.Data) != 1 || packet.Data[0] != 2 {
+		if !receiver.TryRead(&packet) || packet.Session != 2 || packet.Session != c.Session() ||
+			len(packet.Data) != 1 || packet.Data[0] != 2 {
 			t.Fatalf("voice after recovery: %+v", packet)
 		}
-		if err := c.SendVoice([]byte{3}, 4, VoiceOptions{}); err != nil || p.voices != 1 {
+		err = c.SendVoice([]byte{3}, 4, VoiceOptions{})
+		if err != nil || p.voices != 1 {
 			t.Fatalf("SendVoice: %v, writes %d", err, p.voices)
 		}
 	})
@@ -284,9 +314,9 @@ func TestRecoveryStops(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := new(recoveryResolver)
 				c, p, result := startRecovery(t, WithResolver(r), retryEveryTwoSeconds())
-				defer c.Disconnect(t.Context())
 				finishRecovery(t, c, true)
-				if err := <-result; err != nil {
+				err := <-result
+				if err != nil {
 					t.Fatal(err)
 				}
 				close(p.buf)
@@ -301,8 +331,11 @@ func TestRecoveryStops(t *testing.T) {
 				remote := p.remote.Load()
 				if mode == "password" {
 					c.handleCommand(c.currentHandler(), "error id=1028 msg=invalid")
-				} else if err := c.Disconnect(t.Context()); err != nil {
-					t.Fatal(err)
+				} else {
+					err = c.Disconnect(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
 				time.Sleep(time.Minute)
 				synctest.Wait()
@@ -315,13 +348,15 @@ func TestRecoveryStops(t *testing.T) {
 }
 
 func TestFinalRemovalBeforeReadError(t *testing.T) {
-	for _, reason := range []teamspeak.Reason{teamspeak.ReasonKickServer, teamspeak.ReasonKickServerBan, teamspeak.ReasonServerStop} {
+	for _, reason := range []teamspeak.Reason{
+		teamspeak.ReasonKickServer, teamspeak.ReasonKickServerBan, teamspeak.ReasonServerStop,
+	} {
 		t.Run(reason.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, p, result := startRecovery(t, retryEveryTwoSeconds())
-				defer c.Disconnect(t.Context())
 				h := finishRecovery(t, c, true)
-				if err := <-result; err != nil {
+				err := <-result
+				if err != nil {
 					t.Fatal(err)
 				}
 				var drops []DisconnectedEvent
@@ -364,22 +399,25 @@ func TestRecoveryStaleOpenCannotInterruptNewReader(t *testing.T) {
 					<-release
 				}
 			}}))
-		defer c.Disconnect(t.Context())
+		defer func() { _ = c.Disconnect(t.Context()) }()
 		done := make(chan error, 1)
 		go func() { done <- c.Connect(t.Context()) }()
 		synctest.Wait()
-		if err := c.Disconnect(t.Context()); err != nil {
+		err := c.Disconnect(t.Context())
+		if err != nil {
 			t.Fatal(err)
 		}
 		go func() { done <- c.Connect(t.Context()) }()
 		synctest.Wait()
 		h := finishRecovery(t, c, true)
-		if err := <-done; err != nil {
+		err = <-done
+		if err != nil {
 			t.Fatal(err)
 		}
 		active := p.testConn
 		close(release)
-		if err := <-done; err == nil {
+		err = <-done
+		if err == nil {
 			t.Fatal("stale attempt succeeded")
 		}
 		synctest.Wait()
@@ -395,14 +433,16 @@ func TestRecoveryDialsResolvedUDPAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 	c := newTestClient(t, WithResolver(fixedResolver(server.LocalAddr().String())))
-	defer c.Disconnect(t.Context())
+	defer func() { _ = c.Disconnect(t.Context()) }()
 	withFastReconnect(c, nil)
-	if err := c.currentHandler().Close(); err != nil {
+	err = c.currentHandler().Close()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := server.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+	err = server.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err != nil {
 		t.Fatal(err)
 	}
 	var buf [512]byte
@@ -413,7 +453,8 @@ func TestRecoveryDialsResolvedUDPAddress(t *testing.T) {
 }
 
 type blockedInitConn struct {
-	recoveryConn
+	*recoveryConn
+
 	entered chan struct{}
 	release chan struct{}
 }
@@ -424,12 +465,13 @@ func (p *blockedInitConn) WriteTo([]byte, net.Addr) (int, error) {
 	default:
 	}
 	<-p.release
+
 	return 0, io.ErrClosedPipe
 }
 
 func TestRecoveryCancelledDuringFirstWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := &blockedInitConn{entered: make(chan struct{}, 1), release: make(chan struct{})}
+		p := &blockedInitConn{recoveryConn: &recoveryConn{}, entered: make(chan struct{}, 1), release: make(chan struct{})}
 		defer close(p.release)
 		c := mustNew(t, mustIdentity(t), "bot", WithResolver(fixedResolver(unitTestServerAddr)), WithPacketConn(p))
 		ctx, cancel := context.WithCancel(t.Context())

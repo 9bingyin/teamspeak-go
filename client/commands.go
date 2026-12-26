@@ -468,17 +468,7 @@ func (c *Client) handleCommand(h *transport.PacketHandler, s string) {
 	// channellistfinished ends the server's unprompted welcome sequence. It
 	// carries no data of its own, so it is the only reliable marker.
 	if cmd.Name == "channellistfinished" {
-		c.mu.Lock()
-		if c.handler != h {
-			c.mu.Unlock()
-
-			return
-		}
-		h.WelcomeComplete()
-		c.cmdTrack.signalWelcomeComplete()
-		c.mu.Unlock()
-		c.finishViewWelcome(h)
-		c.traceWelcomeDone(h)
+		c.handleWelcomeComplete(h)
 
 		return
 	}
@@ -501,6 +491,20 @@ func (c *Client) handleCommand(h *transport.PacketHandler, s string) {
 	default:
 		c.handleOtherCommand(h, cmd)
 	}
+}
+
+func (c *Client) handleWelcomeComplete(h *transport.PacketHandler) {
+	c.mu.Lock()
+	if c.handler != h {
+		c.mu.Unlock()
+
+		return
+	}
+	h.WelcomeComplete()
+	c.cmdTrack.signalWelcomeComplete()
+	c.mu.Unlock()
+	c.finishViewWelcome(h)
+	c.traceWelcomeDone(h)
 }
 
 // handleOtherCommand holds a named command the SDK does not model under its

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 
 	teamspeak "github.com/honeybbq/teamspeak-go"
@@ -255,7 +256,11 @@ func (c *Client) buildClientInitCommand(tc *crypto.Crypt, authFields ...[2]strin
 		{"client_default_token", opts.privilegeKey},
 		{"hwid", hwid},
 	}
-	return wire.BuildCommandOrdered("clientinit", append(params, authFields...))
+	if len(authFields) != 0 {
+		params = slices.Concat(params, authFields)
+	}
+
+	return wire.BuildCommandOrdered("clientinit", params)
 }
 
 // defaultClientVersion is what clientinit sends unless WithVersion says

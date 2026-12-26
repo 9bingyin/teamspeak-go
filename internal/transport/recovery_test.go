@@ -14,15 +14,12 @@ import (
 func TestReadFailureDrainsLastCommandAndCloses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, server := newTestHandler(t)
-		defer h.Close()
+		defer func() { _ = h.Close() }()
 		closed := make(chan error, 1)
 		var last string
 		h.OnPacket = func(p *Packet) { last = string(p.Data) }
 		h.OnClosed = func(err error) { closed <- err }
-		raw := buildDummyEncryptedS2CCommand(t, 0, byte(PacketTypeCommand)|byte(PacketFlagNewProtocol), []byte("last"))
-		if _, err := server.Write(raw); err != nil {
-			t.Fatal(err)
-		}
+		sendLastCommand(t, server)
 		close(server.send)
 		select {
 		case err := <-closed:
@@ -35,8 +32,18 @@ func TestReadFailureDrainsLastCommandAndCloses(t *testing.T) {
 	})
 }
 
+func sendLastCommand(t *testing.T, server *packetPipe) {
+	t.Helper()
+	raw := buildDummyEncryptedS2CCommand(t, 0, byte(PacketTypeCommand)|byte(PacketFlagNewProtocol), []byte("last"))
+	_, err := server.Write(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 type heldWriteConn struct {
 	net.PacketConn
+
 	entered chan struct{}
 	release chan struct{}
 	done    chan struct{}
@@ -44,6 +51,7 @@ type heldWriteConn struct {
 
 func (c *heldWriteConn) ReadFrom([]byte) (int, net.Addr, error) {
 	<-c.done
+
 	return 0, nil, io.EOF
 }
 
@@ -51,6 +59,7 @@ func (c *heldWriteConn) SetReadDeadline(t time.Time) error {
 	if !t.IsZero() {
 		close(c.done)
 	}
+
 	return nil
 }
 
@@ -59,6 +68,7 @@ func (c *heldWriteConn) WriteTo(b []byte, _ net.Addr) (int, error) {
 		close(c.entered)
 		<-c.release
 	}
+
 	return len(b), nil
 }
 
@@ -66,7 +76,8 @@ func TestRecoveryWaitsForInFlightWrites(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pc := &heldWriteConn{done: make(chan struct{}), entered: make(chan struct{}), release: make(chan struct{})}
 		h := NewPacketHandler(newFuzzCrypt(t), nil)
-		if err := h.StartPacketConn(pc, &net.UDPAddr{}); err != nil {
+		err := h.StartPacketConn(pc, &net.UDPAddr{})
+		if err != nil {
 			t.Fatal(err)
 		}
 		go func() { _ = h.SendVoicePacket([]byte{1}, 4) }()
@@ -75,12 +86,13 @@ func TestRecoveryWaitsForInFlightWrites(t *testing.T) {
 		synctest.Wait()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		err := h.WaitReaderStopped(ctx)
+		err = h.WaitReaderStopped(ctx)
 		close(pc.release)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("socket available with a write in flight: %v", err)
 		}
-		if err := h.WaitReaderStopped(t.Context()); err != nil {
+		err = h.WaitReaderStopped(t.Context())
+		if err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -90,7 +102,8 @@ func TestReadFailureDuringOpenPreservesCause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := NewPacketHandler(newFuzzCrypt(t), nil)
 		h.OnOpen = func(string) { <-h.Done() }
-		if err := h.Start(discardConn{}); !errors.Is(err, io.EOF) {
+		err := h.Start(discardConn{})
+		if !errors.Is(err, io.EOF) {
 			t.Fatalf("Start = %v, want the reader's EOF", err)
 		}
 	})
@@ -101,20 +114,26 @@ func TestReadFailureOnUDPSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer server.Close()
-	conn, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	defer func() { _ = server.Close() }()
+	addr, ok := server.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		t.Fatalf("unexpected UDP address: %T", server.LocalAddr())
+	}
+	conn, err := net.DialUDP("udp4", nil, addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := NewPacketHandler(newFuzzCrypt(t), nil)
-	defer h.Close()
+	defer func() { _ = h.Close() }()
 	closed := make(chan error, 1)
 	h.OnClosed = func(err error) { closed <- err }
-	if err := h.Start(conn); err != nil {
+	err = h.Start(conn)
+	if err != nil {
 		t.Fatal(err)
 	}
 	// Close the socket from outside the handler, not a deliberate h.Close.
-	if err := conn.Close(); err != nil {
+	err = conn.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -133,7 +152,8 @@ func TestRecoveryOnlyCountsPendingAcknowledgements(t *testing.T) {
 		h.SetClientID(9)
 		h.WelcomeComplete()
 		time.Sleep(10 * time.Second)
-		if err := h.SendPacket(byte(PacketTypeCommand), []byte("test"), 0); err != nil {
+		err := h.SendPacket(byte(PacketTypeCommand), []byte("test"), 0)
+		if err != nil {
 			t.Fatal(err)
 		}
 		sig := h.TsCrypt.FakeSignature()
@@ -155,9 +175,10 @@ func TestRecoveryOnlyCountsPendingAcknowledgements(t *testing.T) {
 
 type blockedConn struct {
 	*packetPipe
-	block        PacketType
-	firstCommand atomic.Bool
+
 	entered      chan struct{}
+	firstCommand atomic.Bool
+	block        PacketType
 }
 
 func (c *blockedConn) Write(b []byte) (int, error) {
@@ -171,74 +192,86 @@ func (c *blockedConn) Write(b []byte) (int, error) {
 		default:
 		}
 		<-c.done
+
 		return 0, io.ErrClosedPipe
 	}
+
 	return c.packetPipe.Write(b)
 }
 
 func TestBlockedWriteShutdown(t *testing.T) {
-	for _, mode := range []string{"init", "resend", "read error during resend", "read error during ack"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		want  error
+		name  string
+		block PacketType
+	}{
+		{ErrTimedOut, "init", PacketTypeInit1},
+		{ErrTimedOut, "resend", PacketTypeCommand},
+		{io.EOF, "read error during resend", PacketTypeCommand},
+		{io.EOF, "read error during ack", PacketTypeAck},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, server := newTestPair()
-				conn := &blockedConn{packetPipe: client, block: PacketTypeInit1, entered: make(chan struct{}, 1)}
+				conn := &blockedConn{packetPipe: client, block: tc.block, entered: make(chan struct{}, 1)}
 				h := NewPacketHandler(newFuzzCrypt(t), nil)
 				h.ResponseTimeout = 16 * time.Second
-				defer h.Close()
+				defer func() { _ = h.Close() }()
 				closed := make(chan error, 1)
 				h.OnClosed = func(err error) { closed <- err }
 				var last string
 				h.OnPacket = func(p *Packet) { last = string(p.Data) }
+
 				started := make(chan error, 1)
-				if mode == "init" {
+				if tc.block == PacketTypeInit1 {
 					go func() { started <- h.Start(conn) }()
 				} else {
-					conn.block = PacketTypeCommand
-					if mode == "read error during ack" {
-						conn.block = PacketTypeAck
-					}
-					if err := h.Start(conn); err != nil {
-						t.Fatal(err)
-					}
-					h.ReceivedFinalInitAck()
-					if mode == "read error during ack" {
-						raw := buildDummyEncryptedS2CCommand(t, 0, byte(PacketTypeCommand)|byte(PacketFlagNewProtocol), []byte("last"))
-						if _, err := server.Write(raw); err != nil {
-							t.Fatal(err)
-						}
-					} else {
-						if err := h.TsCrypt.SetSharedSecret(make([]byte, 10), make([]byte, 54), make([]byte, 64)); err != nil {
-							t.Fatal(err)
-						}
-						h.SetClientID(9)
-						h.WelcomeComplete()
-						sendCommand(t, h, []byte("command"))
-					}
+					startBlockedWrite(t, h, conn, server)
 				}
 				<-conn.entered
-				want := ErrTimedOut
-				if mode == "read error during resend" || mode == "read error during ack" {
+				if errors.Is(tc.want, io.EOF) {
 					close(server.send)
-					want = io.EOF
 				} else {
 					time.Sleep(h.ResponseTimeout)
 				}
 				synctest.Wait()
 				select {
 				case err := <-closed:
-					if !errors.Is(err, want) {
-						t.Fatalf("OnClosed = %v, want %v", err, want)
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("OnClosed = %v, want %v", err, tc.want)
 					}
 				default:
 					t.Fatal("blocked write prevented shutdown")
 				}
-				if mode == "init" && !errors.Is(<-started, ErrTimedOut) {
+				if tc.block == PacketTypeInit1 && !errors.Is(<-started, ErrTimedOut) {
 					t.Fatal("Start lost timeout")
 				}
-				if mode == "read error during ack" && last != "last" {
+				if tc.block == PacketTypeAck && last != "last" {
 					t.Fatal("lost final command")
 				}
 			})
 		})
 	}
+}
+
+func startBlockedWrite(t *testing.T, h *PacketHandler, conn *blockedConn, server *packetPipe) {
+	t.Helper()
+	err := h.Start(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ReceivedFinalInitAck()
+	if conn.block == PacketTypeAck {
+		sendLastCommand(t, server)
+
+		return
+	}
+
+	err = h.TsCrypt.SetSharedSecret(make([]byte, 10), make([]byte, 54), make([]byte, 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetClientID(9)
+	h.WelcomeComplete()
+	sendCommand(t, h, []byte("command"))
 }

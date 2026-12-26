@@ -1,6 +1,7 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -358,12 +359,8 @@ func New(id *identity.Identity, addr, nickname string, options ...Option) (*Clie
 	if err != nil {
 		return nil, err
 	}
-	if c.responseTimeout == 0 {
-		c.responseTimeout = transport.PacketTimeout
-	}
-	if c.reconnectTimeout == 0 {
-		c.reconnectTimeout = defaultReconnectTimeout
-	}
+	c.responseTimeout = cmp.Or(c.responseTimeout, transport.PacketTimeout)
+	c.reconnectTimeout = cmp.Or(c.reconnectTimeout, defaultReconnectTimeout)
 	if c.responseTimeout < 3*transport.PingInterval || c.reconnectTimeout < 0 {
 		return nil, fmt.Errorf("%w: response timeout must be at least %s and reconnect timeout cannot be negative",
 			ErrInvalidConfig, 3*transport.PingInterval)
@@ -945,11 +942,13 @@ func (c *Client) startOnPacketConn(
 	previous := c.packetOwner
 	c.mu.Unlock()
 	if previous != nil {
-		if err := previous.WaitReaderStopped(ctx); err != nil {
+		err = previous.WaitReaderStopped(ctx)
+		if err != nil {
 			return err
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	err = ctx.Err()
+	if err != nil {
 		return err
 	}
 	c.mu.Lock()

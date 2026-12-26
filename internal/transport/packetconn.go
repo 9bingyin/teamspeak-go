@@ -23,12 +23,12 @@ var errNoRemoteAddress = errors.New("packet conn adapter has no remote address")
 type packetConnAdapter struct {
 	pc     net.PacketConn
 	remote net.Addr
+	idle   chan struct{}
 	closed atomic.Bool
 	// The adapter owns one reference until Close returns. Each in-flight
 	// WriteTo holds another; only then may a new session reuse pc.
 	mu    sync.Mutex
 	users int
-	idle  chan struct{}
 }
 
 // PacketConnWriter is the write half of the adapter, useful to callers that
@@ -110,15 +110,6 @@ func (a *packetConnAdapter) Write(p []byte) (int, error) {
 	return a.pc.WriteTo(p, a.remote)
 }
 
-func (a *packetConnAdapter) release() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.users--
-	if a.users == 0 {
-		close(a.idle)
-	}
-}
-
 // Close stops the adapter's reader without closing pc.
 func (a *packetConnAdapter) Close() error {
 	if a.closed.Swap(true) {
@@ -128,4 +119,13 @@ func (a *packetConnAdapter) Close() error {
 	defer a.release()
 
 	return a.pc.SetReadDeadline(time.Now())
+}
+
+func (a *packetConnAdapter) release() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.users--
+	if a.users == 0 {
+		close(a.idle)
+	}
 }
