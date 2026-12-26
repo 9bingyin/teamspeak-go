@@ -154,6 +154,7 @@ type Client struct {
 	// default resolver.
 	lookupNicknames bool
 	identity        *identity.Identity
+	cipher          Cipher
 	attempt         *connectAttempt
 	// trace is the caller's Trace, copied by WithTrace.
 	trace  Trace
@@ -332,7 +333,6 @@ func New(id *identity.Identity, addr, nickname string, options ...Option) (*Clie
 	c := &Client{
 		identity:          id,
 		clientInitOptions: &clientInitOptions{version: defaultClientVersion},
-		status:            StatusDisconnected,
 		// Silent unless the application asks: a library has no business
 		// writing to the application's default logger.
 		logger:            slog.New(slog.DiscardHandler),
@@ -351,6 +351,9 @@ func New(id *identity.Identity, addr, nickname string, options ...Option) (*Clie
 		opt.apply(c)
 	}
 
+	if c.cipher != CipherAES128 && c.cipher != CipherAES256 {
+		return nil, fmt.Errorf("%w: unsupported cipher %d", ErrInvalidConfig, c.cipher)
+	}
 	if o := c.clientInitOptions.myTeamSpeak; o != nil && o.account == nil {
 		return nil, fmt.Errorf("%w: invalid myTeamSpeak identity", ErrInvalidConfig)
 	}
@@ -391,6 +394,22 @@ type Option interface {
 type optionFunc func(*Client)
 
 func (f optionFunc) apply(c *Client) { f(c) }
+
+// Cipher selects the connection's AES-EAX packet cipher.
+type Cipher uint8
+
+const (
+	// CipherAES128 is the default for TeamSpeak 3 and 6.
+	CipherAES128 Cipher = Cipher(crypto.AES128)
+	// CipherAES256 requires a server that supports clientinitiv c=1.
+	CipherAES256 Cipher = Cipher(crypto.AES256)
+)
+
+// WithCipher selects the packet cipher without enabling voice encryption.
+// A server that does not support the selection may fail the handshake.
+func WithCipher(cipher Cipher) Option {
+	return optionFunc(func(c *Client) { c.cipher = cipher })
+}
 
 // WithLogger sends the client's logs to logger. Without it the client is
 // silent.
@@ -1085,7 +1104,7 @@ func (c *Client) resolveConnectTarget(
 // bound to the handler instance, so a close reported late by a handler that a
 // later Connect already replaced cannot tear down the new connection.
 func (c *Client) newHandler() *transport.PacketHandler {
-	h := transport.NewPacketHandler(crypto.NewCrypt(c.identity), c.logger)
+	h := transport.NewPacketHandler(crypto.NewCryptWithCipher(c.identity, crypto.Cipher(c.cipher)), c.logger)
 	h.ResponseTimeout = c.responseTimeout
 	h.OnPacket = func(p *transport.Packet) {
 		c.handlePacket(h, p)

@@ -12,14 +12,19 @@ import (
 	"github.com/honeybbq/teamspeak-go/internal/transport"
 )
 
-// VoiceOptions are SendVoice's, SendWhisper's and SendGroupWhisper's optional
-// parameters. It has no fields yet: it is reserved for later.
-type VoiceOptions struct{}
+// VoiceOptions controls SendVoice, SendWhisper and SendGroupWhisper.
+type VoiceOptions struct {
+	// Encrypt protects the entire payload up to the server, including whisper
+	// targets and end-of-speech frames. The default is plaintext regardless
+	// of server or channel policy. This is not end-to-end encryption.
+	Encrypt bool
+}
 
 // SendVoice sends one encoded audio frame, normally teamspeak.CodecOpusVoice
 // or CodecOpusMusic. An empty frame marks the end of speech: the server relays
 // it, and voice receivers get a VoicePacket with empty Data. Without an open
-// connection it returns teamspeak.ErrNotConnected.
+// connection it returns teamspeak.ErrNotConnected. It sends plaintext unless
+// VoiceOptions.Encrypt is set.
 //
 // A frame is at most MaxVoiceFrameSize (484 bytes); a larger one returns an
 // error wrapping ErrVoiceFrameTooLarge without sending anything or advancing the
@@ -36,10 +41,14 @@ type VoiceOptions struct{}
 // A listener gets it only while it is not output-muted and has output
 // hardware. Subscribing to a channel does not bring its voice. Measured on
 // TeamSpeak 3 3.13.8 and TeamSpeak 6 6.0.0-beta13.1.
-func (c *Client) SendVoice(data []byte, codec teamspeak.Codec, _ VoiceOptions) error {
+func (c *Client) SendVoice(data []byte, codec teamspeak.Codec, opts VoiceOptions) error {
 	h := c.connectedHandler()
 	if h == nil {
 		return teamspeak.ErrNotConnected
+	}
+
+	if opts.Encrypt {
+		return notConnected(h.SendVoicePacketEncrypted(data, byte(codec)))
 	}
 
 	return notConnected(h.SendVoicePacket(data, byte(codec)))
@@ -49,12 +58,7 @@ func (c *Client) SendVoice(data []byte, codec teamspeak.Codec, _ VoiceOptions) e
 // to the server. It also encrypts the empty frame ending speech. The server
 // decides how it relays voice to listeners; this is not end-to-end encryption.
 func (c *Client) SendVoiceEncrypted(data []byte, codec teamspeak.Codec) error {
-	h := c.connectedHandler()
-	if h == nil {
-		return teamspeak.ErrNotConnected
-	}
-
-	return notConnected(h.SendVoicePacketEncrypted(data, byte(codec)))
+	return c.SendVoice(data, codec, VoiceOptions{Encrypt: true})
 }
 
 // notConnected reports a send the transport refused for having no open
@@ -111,7 +115,7 @@ type WhisperTargets struct {
 // the rest of what decides whether voice is relayed does: see SendVoice.
 // Without an open connection it returns teamspeak.ErrNotConnected.
 func (c *Client) SendWhisper(
-	data []byte, targets WhisperTargets, codec teamspeak.Codec, _ VoiceOptions,
+	data []byte, targets WhisperTargets, codec teamspeak.Codec, opts VoiceOptions,
 ) error {
 	clients := make([]uint16, len(targets.Clients))
 	for i, id := range targets.Clients {
@@ -127,7 +131,7 @@ func (c *Client) SendWhisper(
 		return teamspeak.ErrNotConnected
 	}
 
-	return notConnected(h.SendWhisperPacket(data, clients, channels, byte(codec)))
+	return notConnected(h.SendWhisperPacket(data, clients, channels, byte(codec), opts.Encrypt))
 }
 
 // GroupWhisperType is which clients a group whisper reaches: the packet's
@@ -228,7 +232,7 @@ func (t GroupWhisperTarget) Scope() GroupWhisperScope { return t.scope }
 // as for SendWhisper. Without an open connection it returns
 // teamspeak.ErrNotConnected.
 func (c *Client) SendGroupWhisper(
-	data []byte, target GroupWhisperTarget, codec teamspeak.Codec, _ VoiceOptions,
+	data []byte, target GroupWhisperTarget, codec teamspeak.Codec, opts VoiceOptions,
 ) error {
 	if !target.valid {
 		return ErrInvalidWhisperTarget
@@ -239,7 +243,9 @@ func (c *Client) SendGroupWhisper(
 		return teamspeak.ErrNotConnected
 	}
 
-	return notConnected(h.SendGroupWhisperPacket(data, byte(target.kind), byte(target.scope), target.id, byte(codec)))
+	return notConnected(h.SendGroupWhisperPacket(
+		data, byte(target.kind), byte(target.scope), target.id, byte(codec), opts.Encrypt,
+	))
 }
 
 // ServerCapabilities reports what the connected server is: version, generation,

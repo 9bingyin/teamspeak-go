@@ -1,5 +1,5 @@
 // Package crypto implements TeamSpeak 3 packet protection: the per-packet key
-// and nonce derivation from the handshake's shared secret, AES-128 EAX with a
+// and nonce derivation from the handshake's shared secret, AES-128 or AES-256 EAX with a
 // 64-bit tag, the fake signature that authenticates unencrypted packets, and
 // the key exchange primitives the handshake uses.
 package crypto
@@ -35,12 +35,19 @@ const (
 	p256PointPrefix         = 0x04
 	p256UncompressedKeySize = 65
 	packetTypeMask          = 0x0F
-	generationIDShift       = 32
-	fromServerShift         = 40
 	fakeSignatureSize       = 8
 	ivAlphaSize             = 10
 	sha1NumBufSize          = 20
 	bitsPerByte             = 8
+)
+
+// Cipher is the packet cipher advertised in clientinitiv.
+type Cipher uint8
+
+// Packet cipher values on the wire.
+const (
+	AES128 Cipher = 0
+	AES256 Cipher = 1
 )
 
 // Crypt holds a connection's crypto state: the identity it authenticates with,
@@ -56,41 +63,38 @@ type Crypt struct {
 	// puzzle is the connection's Init1 RSA puzzle: what it answered and
 	// what it cost.
 	puzzle       puzzleState
-	cachedKeys   map[uint64]KeyNonce
+	cipher       Cipher
+	cachedKeys   map[cacheKey][]byte
 	ivStruct     []byte
 	fakeSig      [fakeSignatureSize]byte
 	keyMu        sync.Mutex
 	initComplete atomic.Bool
 }
 
-// KeyNonce is a derived AES key and EAX nonce for one direction, packet type
-// and generation, before the packet ID is mixed into the key.
-type KeyNonce struct {
-	Key   []byte
-	Nonce []byte
-	Gen   uint32
-}
-
-// makeCacheKey packs (fromServer, packetType, generationID) into a map key without allocating.
-func makeCacheKey(fromServer bool, packetType byte, generationID uint32) uint64 {
-	var key uint64
-	if fromServer {
-		key = 1 << fromServerShift
-	}
-	key |= uint64(packetType&packetTypeMask) << generationIDShift
-	key |= uint64(generationID)
-
-	return key
+type cacheKey struct {
+	generation uint32
+	packetType byte
+	fromServer bool
+	cipher     Cipher
 }
 
 // NewCrypt returns a Crypt for id with no shared secret; until one is set,
 // packets use the protocol's fixed dummy key.
 func NewCrypt(id *identity.Identity) *Crypt {
+	return NewCryptWithCipher(id, AES128)
+}
+
+// NewCryptWithCipher selects the cipher for both handshake and session packets.
+func NewCryptWithCipher(id *identity.Identity, cipher Cipher) *Crypt {
 	return &Crypt{
 		Identity:   id,
-		cachedKeys: make(map[uint64]KeyNonce),
+		cipher:     cipher,
+		cachedKeys: make(map[cacheKey][]byte),
 	}
 }
+
+// Cipher returns the cipher fixed for this connection.
+func (tc *Crypt) Cipher() Cipher { return tc.cipher }
 
 // String describes the crypt without its keys.
 func (tc *Crypt) String() string {

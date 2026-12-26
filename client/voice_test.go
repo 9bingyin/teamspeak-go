@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -83,9 +84,9 @@ func TestHandleVoicePacket_IgnoresTruncatedPackets(t *testing.T) {
 	}
 }
 
-func newVoiceTestClientWithPipe(t *testing.T) (*Client, *pipePair) {
+func newVoiceTestClientWithPipe(t *testing.T, opts ...Option) (*Client, *pipePair) {
 	t.Helper()
-	c, server := newTestClientWithPipe(t)
+	c, server := newTestClientWithPipe(t, opts...)
 	completeCryptoInit(t, c.handler)
 	c.mu.Lock()
 	c.status = StatusConnected
@@ -93,6 +94,45 @@ func newVoiceTestClientWithPipe(t *testing.T) (*Client, *pipePair) {
 	_ = readFromPipe(t, server) // Init1 from Start
 
 	return c, server
+}
+
+// Complete datagrams from Python hashlib and PyCryptodome AES.MODE_EAX,
+// mac_len=8, with the zero IV from completeCryptoInit and client ID zero.
+func TestEncryptedAudioDatagrams(t *testing.T) {
+	for cipher, v := range map[Cipher]struct {
+		voice, direct, group string
+	}{
+		CipherAES128: {
+			"91d08a1fdf61fd83000000000006633d540ab8",
+			"f2e56dc2762d284effff000001cbf1ccaf5b519dc223128ca29685b9033bd7",
+			"1dcf3442f1f4dda80000000021c02c359982950221693cf3d4bf"},
+		CipherAES256: {
+			"896dbb8e2bd589ae00000000006087578e4b57",
+			"74cd6f04c9110281ffff0000012d57ddde2b65fae245482421b99f3e663cb3",
+			"69986187fc73f40100000000219ee7028cd244efc162b7ead6df"},
+	} {
+		c, peer := newVoiceTestClientWithPipe(t, WithCipher(cipher))
+		c.SeedVoiceCounterForTest(true, 65535, 0)
+		check := func(want string, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := hex.EncodeToString(readFromPipe(t, peer)); got != want {
+				t.Errorf("cipher %d: got %s, want %s", cipher, got, want)
+			}
+		}
+		frame := []byte{0xf8, 0xff, 0xfe}
+		opts := VoiceOptions{Encrypt: true}
+		targets := WhisperTargets{
+			Clients:  []teamspeak.ClientID{0x0102},
+			Channels: []teamspeak.ChannelID{0x0102030405060708},
+		}
+		check(v.voice, c.SendVoice(frame, teamspeak.CodecOpusVoice, opts))
+		check(v.direct, c.SendWhisper(frame, targets, teamspeak.CodecOpusVoice, opts))
+		group := WhisperToAllClients(GroupWhisperCurrentChannel)
+		check(v.group, c.SendGroupWhisper(nil, group, teamspeak.CodecOpusVoice, opts))
+	}
 }
 
 func TestSendVoiceEncrypted(t *testing.T) {

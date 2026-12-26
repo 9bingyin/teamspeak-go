@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	teamspeak "github.com/honeybbq/teamspeak-go"
 	"github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/internal/teststrict"
+	"github.com/honeybbq/teamspeak-go/internal/transport"
 	"github.com/honeybbq/teamspeak-go/perm"
 	"github.com/honeybbq/teamspeak-go/serverquery"
 )
@@ -178,6 +180,49 @@ func relayWaitKnown(t *testing.T, s, l *x5Peer) {
 			l.c.ClientID(), l.c.ChannelID(), l.c.Status(), s.c.ClientID(), s.c.ChannelID(), s.c.Status(), liveEventWait)
 	}
 	time.Sleep(500 * time.Millisecond)
+}
+
+func TestIntegration_VoiceRelay_TS6EncryptedAudio(t *testing.T) {
+	if os.Getenv("TEAMSPEAK_QUERY_FAMILY") != "ts6" {
+		teststrict.Skip(t, teststrict.CategoryTS6Only, "AES-256 requires TeamSpeak 6")
+	}
+	a := x5Connect(t, "enc-a", client.WithCipher(client.CipherAES256))
+	b := x5Connect(t, "enc-b")
+	relayWaitKnown(t, a, b)
+	opts := client.VoiceOptions{Encrypt: true}
+	targets := client.WhisperTargets{Clients: []teamspeak.ClientID{b.c.ClientID()}}
+	group := client.WhisperToAllClients(client.GroupWhisperCurrentChannel)
+	for i, send := range []func(int, []byte) error{
+		func(_ int, d []byte) error { return a.c.SendVoice(d, teamspeak.CodecOpusVoice, opts) },
+		func(_ int, d []byte) error { return a.c.SendWhisper(d, targets, teamspeak.CodecOpusVoice, opts) },
+		func(_ int, d []byte) error { return a.c.SendGroupWhisper(d, group, teamspeak.CodecOpusVoice, opts) },
+	} {
+		b.reset()
+		x5Send(t, 10, i*10, x5Interval, send)
+		vrWait(b, 10, 2*time.Second)
+		wantType := transport.PacketTypeVoice
+		if i != 0 {
+			wantType = transport.PacketTypeVoiceWhisper
+		}
+		got := vrFrom(b.packets(), a.c.ClientID(), wantType == transport.PacketTypeVoiceWhisper)
+		records := b.tap.records()
+		if len(records) < len(got) {
+			t.Fatalf("form %d: tap saw %d datagrams for %d received frames", i, len(records), len(got))
+		}
+		for _, r := range records {
+			if r.Type != byte(wantType) || r.Flags&byte(transport.PacketFlagUnencrypted) != 0 {
+				t.Errorf("form %d: datagram %d has type %d flags %#x, want encrypted type %d", i, r.ID, r.Type, r.Flags, wantType)
+			}
+		}
+		if len(got) < 9 {
+			t.Errorf("form %d: received %d/10", i, len(got))
+		}
+		for _, p := range got {
+			if p.Frame < i*10 || p.Frame >= (i+1)*10 {
+				t.Errorf("form %d: unexpected payload: %s", i, p)
+			}
+		}
+	}
 }
 
 func TestIntegration_VoiceRelay_DefaultRelaysVoiceAndWhispers(t *testing.T) {

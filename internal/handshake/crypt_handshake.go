@@ -186,13 +186,16 @@ func buildInit1Step4Packet(ctx context.Context, tc *crypto.Crypt, data []byte) (
 // clientInitIV is the Init1 step 4 packet: the challenge echoed, its answer y,
 // and the clientinitiv command carrying alpha.
 func clientInitIV(tc *crypto.Crypt, data, y, alpha []byte) []byte {
-	cmd := wire.BuildCommandOrdered("clientinitiv", [][2]string{
+	params := [][2]string{
 		{"alpha", base64.StdEncoding.EncodeToString(alpha)},
 		{"omega", tc.Identity.PublicKey()},
 		{"ot", "1"},
 		{"ip", ""},
-	})
-	cmdBytes := []byte(cmd)
+	}
+	if tc.Cipher() == crypto.AES256 {
+		params = append(params, [2]string{"c", "1"})
+	}
+	cmdBytes := []byte(wire.BuildCommandOrdered("clientinitiv", params))
 
 	sendData := make([]byte, initVersionLen+initTypeLen+232+64+len(cmdBytes))
 	binary.BigEndian.PutUint32(sendData[0:4], InitVersion)

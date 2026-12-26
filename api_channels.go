@@ -93,8 +93,8 @@ type Channel struct {
 	// CodecLatencyFactor is the codec's latency factor
 	// (channel_codec_latency_factor).
 	CodecLatencyFactor *int32
-	// IsUnencrypted reports a channel whose voice is not encrypted
-	// (channel_codec_is_unencrypted).
+	// IsUnencrypted reports the channel policy (channel_codec_is_unencrypted),
+	// not whether a particular voice packet was encrypted.
 	IsUnencrypted *bool
 	// IsMaxClientsUnlimited reports a channel with no client limit
 	// (channel_flag_maxclients_unlimited).
@@ -235,8 +235,8 @@ type ChannelCreateOptions struct {
 	// CodecLatencyFactor is how many packets of voice to send at once
 	// (channel_codec_latency_factor).
 	CodecLatencyFactor *int32
-	// IsUnencrypted sends the channel's voice unencrypted
-	// (channel_codec_is_unencrypted).
+	// IsUnencrypted sets the channel policy (channel_codec_is_unencrypted):
+	// true for plaintext, false for encryption. The server can override it.
 	IsUnencrypted *bool
 	// IsMaxClientsUnlimited ignores MaxClients
 	// (channel_flag_maxclients_unlimited).
@@ -373,8 +373,8 @@ type ChannelEditOptions struct {
 	// CodecLatencyFactor is how many packets of voice to send at once
 	// (channel_codec_latency_factor).
 	CodecLatencyFactor *int32
-	// IsUnencrypted sends the channel's voice unencrypted
-	// (channel_codec_is_unencrypted).
+	// IsUnencrypted sets the channel policy (channel_codec_is_unencrypted):
+	// true for plaintext, false for encryption. The server can override it.
 	IsUnencrypted *bool
 	// IsMaxClientsUnlimited ignores MaxClients
 	// (channel_flag_maxclients_unlimited).

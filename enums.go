@@ -223,7 +223,7 @@ func (m BannerMode) String() string {
 	return enumName(m, bannerModeNames[:], "banner mode")
 }
 
-// CodecEncryptionMode is whether a server encrypts voice
+// CodecEncryptionMode is the server policy for channel voice encryption
 // (virtualserver_codec_encryption_mode).
 type CodecEncryptionMode int32
 
@@ -231,9 +231,10 @@ const (
 	// CodecEncryptionModePerChannel lets each channel's
 	// channel_codec_is_unencrypted decide.
 	CodecEncryptionModePerChannel CodecEncryptionMode = 0
-	// CodecEncryptionModeForcedOff never encrypts voice.
+	// CodecEncryptionModeForcedOff sets all channels to unencrypted.
 	CodecEncryptionModeForcedOff CodecEncryptionMode = 1
-	// CodecEncryptionModeForcedOn always encrypts voice.
+	// CodecEncryptionModeForcedOn sets all channels to encrypted. It does not
+	// guarantee that the server rejects plaintext from a client.
 	CodecEncryptionModeForcedOn CodecEncryptionMode = 2
 )
 

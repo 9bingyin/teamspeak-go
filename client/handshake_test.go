@@ -10,6 +10,7 @@ import (
 
 	"github.com/honeybbq/teamspeak-go/identity"
 	"github.com/honeybbq/teamspeak-go/internal/crypto"
+	"github.com/honeybbq/teamspeak-go/internal/handshake"
 	"github.com/honeybbq/teamspeak-go/internal/transport"
 	"github.com/honeybbq/teamspeak-go/internal/wire"
 )
@@ -315,6 +316,40 @@ func TestBuildClientInitCommand_PreservesCredentialFieldOrder(t *testing.T) {
 	}
 }
 
+func TestClientInitIVCipher(t *testing.T) {
+	id, err := identity.Parse(testClientIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = New(id, "localhost", "test", WithCipher(2))
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("unsupported cipher: %v", err)
+	}
+	challenge := make([]byte, 233)
+	challenge[0], challenge[64], challenge[128] = 3, 2, 15
+	for _, test := range []struct {
+		want string
+		opts []Option
+	}{
+		{"", nil},
+		{"", []Option{WithCipher(CipherAES128)}},
+		{"1", []Option{WithCipher(CipherAES256)}},
+	} {
+		c := mustNew(t, id, "test", test.opts...)
+		out, err := handshake.ProcessInit1(t.Context(), c.handler.TsCrypt, challenge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := wire.ParseCommand(string(out[5+232+64:]))
+		if cmd == nil || cmd.Name != "clientinitiv" {
+			t.Fatal("missing clientinitiv")
+		}
+		if v, present := cmd.Params["c"]; v != test.want || present != (test.want != "") {
+			t.Errorf("clientinitiv c=%q (present=%t), want %q", v, present, test.want)
+		}
+	}
+}
+
 func TestHandlePacket_Init1_Step0_SendsStep1(t *testing.T) {
 	c, serverConn := newTestClientWithPipe(t)
 	c.handler.OnClosed = func(error) {}
@@ -329,6 +364,7 @@ func TestHandlePacket_Init1_Step0_SendsStep1(t *testing.T) {
 
 	// Wrap as S2C Init1 raw packet: [8 tag][2 ID][1 TypeFlagged][21 payload]
 	pktBytes := make([]byte, 8+3+len(step0))
+	copy(pktBytes, "TS3INIT1")
 	pktBytes[10] = 0x08 // PacketTypeInit1
 	copy(pktBytes[11:], step0)
 	_, writeErr := serverConn.Write(pktBytes)

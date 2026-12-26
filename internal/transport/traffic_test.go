@@ -89,7 +89,7 @@ func TestHandler_CountsWholeDatagramsSent(t *testing.T) {
 	_ = readPacket(t, serverConn) // Init1, already counted as control
 
 	before := h.Traffic().Sent
-	err := h.SendGroupWhisperPacket([]byte{1, 2, 3}, 3, 0, 0, 5)
+	err := h.SendGroupWhisperPacket([]byte{1, 2, 3}, 3, 0, 0, 5, false)
 	if err != nil {
 		t.Fatal(err)
 	}

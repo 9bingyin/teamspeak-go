@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -68,6 +69,22 @@ func TestMyTeamSpeakClientInitBindsEachConnection(t *testing.T) {
 			t.Fatal("authSign also verifies for a previous connection")
 		}
 		previousChallenge, previousSignature = challenge, sig
+	}
+}
+
+func TestMyTeamSpeakClientInitAES256(t *testing.T) {
+	account := syntheticMyTeamSpeakIdentity()
+	c := newTestClient(t, WithCipher(CipherAES256), WithMyTeamSpeak(account))
+	iv := bytes.Repeat([]byte{0x42}, 64)
+	cmd := sendTestMyTeamSpeakClientInit(t, c, iv)
+	sig, err := base64.StdEncoding.DecodeString(cmd.Params["authSign"])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	digest := sha512.Sum512(append([]byte{0x30, 8, 0, 0, 0, 0}, iv...))
+	if !ed25519.Verify(account.PublicKey, append(digest[:], "MyTeamSpeakID"...), sig) {
+		t.Fatal("authSign does not verify against the full AES-256 challenge")
 	}
 }
 

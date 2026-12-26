@@ -189,13 +189,13 @@ func newPipePair() (io.ReadWriteCloser, *pipePair) {
 // newTestClientWithPipe creates a Client wired to an in-memory pipePair.
 // The returned server-side *pipePair lets tests read what the handler sends
 // and inject S2C packets.
-func newTestClientWithPipe(t *testing.T) (*Client, *pipePair) {
+func newTestClientWithPipe(t *testing.T, opts ...Option) (*Client, *pipePair) {
 	t.Helper()
 	id, err := identity.Parse(testClientIdentity)
 	if err != nil {
 		t.Fatalf("IdentityFromString: %v", err)
 	}
-	c := mustNew(t, id, "TestBot")
+	c := mustNew(t, id, "TestBot", opts...)
 	clientConn, serverConn := newPipePair()
 	startErr := c.handler.Start(clientConn)
 	if startErr != nil {

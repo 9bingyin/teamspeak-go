@@ -35,6 +35,51 @@ func TestGetSharedSecret2(t *testing.T) {
 	}
 }
 
+// Python hashlib and PyCryptodome AES.MODE_EAX (mac_len=8), 64 zero IV
+// bytes. The dummy vectors are the raw TS6 pre-handshake material.
+func TestPacketCipherVectors(t *testing.T) {
+	for cipher, v := range map[crypto.Cipher]struct {
+		dummyKey, dummyNonce string
+		key, nonce           string
+		serverPacket         string
+	}{
+		crypto.AES128: {
+			"633a5c77696e646f77735c7379737465", "6d5c6669726577616c6c33322e63706c",
+			"ab31802ee74cc46154a31854443a6375", "bd4008994c63de6e4112b1e2ffe57466",
+			"570e1427fa6fed1aabcd000d174156dee84448"},
+		crypto.AES256: {
+			"633a5c77696e646f77735c73797374656d5c6669726577616c6c33322e63706c",
+			"3b633a5c77696e646f77735c73797374656d33325c6669726577616c6c617069",
+			"5c92ab72a9f428992195df82367797192fbdb0fc13aa6e3d3565aa6509c2e46f",
+			"1a9ea368650111eeebf096b86daa7c90295abc910b26460bd514dad52feaced0",
+			"75176c534a599c05abcd00fa7c3991b0e58adc"},
+	} {
+		tc := crypto.NewCryptWithCipher(nil, cipher)
+		check := func(dummy bool, wantKey, wantNonce string) {
+			t.Helper()
+			key, nonce := tc.GetKeyNonce(false, 0xbeef, 0x01020304, 1, dummy)
+			defer crypto.ReleaseKeyBuffer(key)
+			if hex.EncodeToString(key) != wantKey || hex.EncodeToString(nonce) != wantNonce {
+				t.Errorf("cipher %d dummy=%t: key=%x nonce=%x", cipher, dummy, key, nonce)
+			}
+		}
+		check(true, v.dummyKey, v.dummyNonce)
+		err := tc.SetSharedSecret(make([]byte, 10), make([]byte, 54), make([]byte, 64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(false, v.key, v.nonce)
+		pkt, err := hex.DecodeString(v.serverPacket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := tc.Decrypt(0, 0xabcd, 0x01020304, pkt[8:11], pkt[11:], pkt[:8], false, false)
+		if err != nil || hex.EncodeToString(data) != "abcd010204aabbcc" {
+			t.Errorf("cipher %d: decrypted %x, err=%v", cipher, data, err)
+		}
+	}
+}
+
 func TestGetKeyNonce(t *testing.T) {
 	ivStructHex := "10ea569521d4d88e06a63db265416d780daf03a1ee4d3731ba22e8981e61d292" +
 		"febebc434ce2a2ac36e8e1bd2b6cd9c953f84d7a269cc42f33917de8c47b8bdf"
@@ -396,7 +441,13 @@ func TestDecryptInit1Passthrough(t *testing.T) {
 	tc := crypto.NewCrypt(nil)
 	data := []byte{0xAA, 0xBB}
 	header := []byte{0x00}
-	pt, err := tc.Decrypt(8, 0, 0, header, data, nil, false, false)
+	for _, tag := range []string{"", "TS3INIT", "TS3INIT2", "TS3INIT10"} {
+		_, err := tc.Decrypt(8, 0, 0, header, data, []byte(tag), false, true)
+		if err == nil {
+			t.Errorf("accepted Init1 tag %q", tag)
+		}
+	}
+	pt, err := tc.Decrypt(8, 0, 0, header, data, []byte("TS3INIT1"), false, false)
 	if err != nil {
 		t.Fatalf("Decrypt Init1 failed: %v", err)
 	}
@@ -460,13 +511,13 @@ func TestEncryptDecryptEAXRoundtripDummy(t *testing.T) {
 }
 
 func TestAcquireReleaseKeyBuffer(t *testing.T) {
-	buf := crypto.AcquireKeyBuffer()
-	if len(buf) != 16 {
-		t.Errorf("buffer len = %d, want 16", len(buf))
+	buf := crypto.AcquireKeyBuffer(crypto.AES256)
+	if len(buf) != 32 {
+		t.Errorf("buffer len = %d, want 32", len(buf))
 	}
 	crypto.ReleaseKeyBuffer(buf)
 	// Acquire again — should get a buffer of the correct length
-	buf2 := crypto.AcquireKeyBuffer()
+	buf2 := crypto.AcquireKeyBuffer(crypto.AES128)
 	if len(buf2) != 16 {
 		t.Errorf("recycled buffer len = %d, want 16", len(buf2))
 	}

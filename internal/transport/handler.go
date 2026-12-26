@@ -1371,85 +1371,52 @@ func (h *PacketHandler) sendVoice(data []byte, codec byte, encrypt bool) error {
 	if len(data) > MaxVoiceFrameSize {
 		return fmt.Errorf("%w: %d bytes, at most %d", ErrVoiceFrameTooLarge, len(data), MaxVoiceFrameSize)
 	}
-	pID, pGen, clid := h.nextVoiceIdentity()
+	payload := getPooledBytes(&voicePayloadPool, voiceHeaderSize+len(data))
+	defer putPooledBytes(&voicePayloadPool, payload)
+	payload[2] = codec
+	copy(payload[voiceHeaderSize:], data)
 
-	payloadLen := voiceHeaderSize + len(data)
-
-	voicePayload := getPooledBytes(&voicePayloadPool, payloadLen)
-	binary.BigEndian.PutUint16(voicePayload[0:2], pID)
-	voicePayload[2] = codec
-	copy(voicePayload[voiceHeaderSize:], data)
-
-	typeFlagged := byte(PacketTypeVoice) | byte(PacketFlagUnencrypted)
-	if encrypt {
-		typeFlagged = byte(PacketTypeVoice)
-	}
-	p := &Packet{
-		TypeFlagged:  typeFlagged,
-		ID:           pID,
-		GenerationID: pGen,
-		Data:         voicePayload,
-		ClientID:     clid,
-	}
-
-	header := p.BuildC2SHeader()
-
-	final := getPooledBytes(&bufPool, tagSize+headerSize+payloadLen)
-
-	err := h.sealVoice(final, header, voicePayload, p, encrypt)
-	if err != nil {
-		putPooledBytes(&bufPool, final)
-		putPooledBytes(&voicePayloadPool, voicePayload)
-
-		return err
-	}
-
-	err = h.write(final[:tagSize+headerSize+payloadLen])
-
-	putPooledBytes(&bufPool, final)
-	putPooledBytes(&voicePayloadPool, voicePayload)
-
-	return err
+	return h.sendAudio(PacketTypeVoice, payload, 0, encrypt)
 }
 
-func (h *PacketHandler) nextVoiceIdentity() (uint16, uint32, uint16) {
-	h.mu.Lock()
-	pID := h.packetCounter[PacketTypeVoice]
-	pGen := h.generationCounter[PacketTypeVoice]
-	h.packetCounter[PacketTypeVoice]++
-	if h.packetCounter[PacketTypeVoice] == 0 {
-		h.generationCounter[PacketTypeVoice]++
-	}
-	clid := uint16(h.clientID.Load()) //nolint:gosec // stored from a uint16
-	h.mu.Unlock()
-
-	return pID, pGen, clid
-}
-
-// sealVoice writes the tag, header and payload of voice packet p into final:
-// the payload encrypted under the session key, or in the clear under the fake
-// signature.
-func (h *PacketHandler) sealVoice(final, header, payload []byte, p *Packet, encrypt bool) error {
+// The first two payload bytes repeat the outer packet ID. Voice and whisper
+// use separate counters; both whisper forms share one.
+func (h *PacketHandler) sendAudio(kind PacketType, payload []byte, flags byte, encrypt bool) error {
 	if !encrypt {
-		fakeSig := h.TsCrypt.FakeSignature()
-		copy(final[0:8], fakeSig[:])
-		copy(final[8:13], header)
-		copy(final[13:], payload)
-
-		return nil
+		flags |= byte(PacketFlagUnencrypted)
 	}
-	ciphertext, tag, err := h.TsCrypt.Encrypt(byte(PacketTypeVoice), p.ID, p.GenerationID, header, payload, false, false)
-	if err != nil {
-		return err
-	}
-	copy(final[0:8], tag)
-	copy(final[8:13], header)
-	copy(final[13:], ciphertext)
+	id, gen := h.nextPacketIdentity(byte(kind))
+	binary.BigEndian.PutUint16(payload, id)
 
-	return nil
+	// Audio is never retransmitted. Keep its packet and plaintext signature
+	// local rather than passing them through the resend queue.
+	p := Packet{
+		TypeFlagged: byte(kind) | flags,
+		ID:          id,
+		ClientID:    uint16(h.clientID.Load()), //nolint:gosec // stored from a uint16
+	}
+	header := p.BuildC2SHeader()
+	final := getPooledBytes(&bufPool, tagSize+headerSize+len(payload))
+	defer putPooledBytes(&bufPool, final)
+
+	if encrypt {
+		ciphertext, tag, err := h.TsCrypt.Encrypt(byte(kind), id, gen, header, payload, false, false)
+		if err != nil {
+			return err
+		}
+		copy(final, tag)
+		payload = ciphertext
+	} else {
+		sig := h.TsCrypt.FakeSignature()
+		copy(final, sig[:])
+	}
+	copy(final[tagSize:], header)
+	copy(final[tagSize+headerSize:], payload)
+
+	return h.write(final)
 }
 
-// SendWhisperPacket sends an unencrypted VoiceWhisper packet in its direct
+// SendWhisperPacket sends a VoiceWhisper packet in its direct
 // form (the new-protocol flag unset) to up to 255 channels and up to 32
 // clients, at least one of the two, regardless of the channels the clients are
 // in. On a handler that is not open it returns ErrNotOpen.
@@ -1457,7 +1424,9 @@ func (h *PacketHandler) sealVoice(final, header, payload []byte, p *Packet, encr
 // Payload layout: u16 voice packet ID, u8 codec, u8 channel target count, u8
 // client target count, one u64 per channel ID, one u16 per client ID, then the
 // Opus frame.
-func (h *PacketHandler) SendWhisperPacket(data []byte, clients []uint16, channels []uint64, codec byte) error {
+func (h *PacketHandler) SendWhisperPacket(
+	data []byte, clients []uint16, channels []uint64, codec byte, encrypt bool,
+) error {
 	err := h.checkWhisper(clients, channels)
 	if err != nil {
 		return err
@@ -1478,17 +1447,19 @@ func (h *PacketHandler) SendWhisperPacket(data []byte, clients []uint16, channel
 	}
 	copy(payload[at:], data)
 
-	return h.sendWhisperPayload(payload, 0)
+	return h.sendAudio(PacketTypeVoiceWhisper, payload, 0, encrypt)
 }
 
-// SendGroupWhisperPacket sends an unencrypted VoiceWhisper packet in its group
+// SendGroupWhisperPacket sends a VoiceWhisper packet in its group
 // form (the new-protocol flag set): a group type, a target scope and one u64
 // ID, which is 0 where the type has none. On a handler that is not open it
 // returns ErrNotOpen.
 //
 // Payload layout: u16 voice packet ID, u8 codec, u8 group type, u8 scope, u64
 // ID, then the Opus frame.
-func (h *PacketHandler) SendGroupWhisperPacket(data []byte, groupType, scope byte, id uint64, codec byte) error {
+func (h *PacketHandler) SendGroupWhisperPacket(
+	data []byte, groupType, scope byte, id uint64, codec byte, encrypt bool,
+) error {
 	if !h.IsOpen() {
 		return ErrNotOpen
 	}
@@ -1500,38 +1471,7 @@ func (h *PacketHandler) SendGroupWhisperPacket(data []byte, groupType, scope byt
 	binary.BigEndian.PutUint64(payload[5:], id)
 	copy(payload[groupWhisperHeaderSize:], data)
 
-	return h.sendWhisperPayload(payload, byte(PacketFlagNewProtocol))
-}
-
-// sendWhisperPayload numbers a whisper payload, whose first two bytes are
-// left for the voice packet ID, and writes it.
-func (h *PacketHandler) sendWhisperPayload(payload []byte, flags byte) error {
-	h.mu.Lock()
-	pID := h.packetCounter[PacketTypeVoiceWhisper]
-	pGen := h.generationCounter[PacketTypeVoiceWhisper]
-	h.packetCounter[PacketTypeVoiceWhisper]++
-	if h.packetCounter[PacketTypeVoiceWhisper] == 0 {
-		h.generationCounter[PacketTypeVoiceWhisper]++
-	}
-	clid := uint16(h.clientID.Load()) //nolint:gosec // stored from a uint16
-	h.mu.Unlock()
-	binary.BigEndian.PutUint16(payload[0:2], pID)
-
-	p := &Packet{
-		TypeFlagged:  byte(PacketTypeVoiceWhisper) | byte(PacketFlagUnencrypted) | flags,
-		ID:           pID,
-		GenerationID: pGen,
-		Data:         payload,
-		ClientID:     clid,
-	}
-
-	final := make([]byte, tagSize+headerSize+len(payload))
-	fakeSig := h.TsCrypt.FakeSignature()
-	copy(final[0:8], fakeSig[:])
-	copy(final[8:13], p.BuildC2SHeader())
-	copy(final[13:], payload)
-
-	return h.write(final)
+	return h.sendAudio(PacketTypeVoiceWhisper, payload, byte(PacketFlagNewProtocol), encrypt)
 }
 
 func (h *PacketHandler) checkWhisper(clients []uint16, channels []uint64) error {

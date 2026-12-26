@@ -163,7 +163,21 @@ err := c.SendVoice(nil, teamspeak.CodecOpusVoice, client.VoiceOptions{})
 - An empty frame marks the end of speech. The server relays it, and a
   `VoiceReceiver` gets a `VoicePacket` with empty `Data`. Send one when the
   speaker stops.
-- `client.VoiceOptions` has no fields yet; pass the zero value.
+- `client.VoiceOptions{}` sends plaintext to the server for voice and both
+  whisper forms. Pass `client.VoiceOptions{Encrypt: true}` on every frame,
+  including the empty end frame, to encrypt that hop. `SendVoiceEncrypted`
+  is shorthand for this option. This is not end-to-end encryption.
+- `client.WithCipher(client.CipherAES256)` requests AES-256 instead of the
+  default AES-128 at connection time. It requires server support and does
+  not enable voice encryption by itself.
+- The server's voice policy does not change these send defaults. For
+  `virtualserver_codec_encryption_mode=0`, the channel selects encryption
+  (`channel_codec_is_unencrypted=0` means encrypted, `1` means plaintext).
+  Mode `1` sets all channels to plaintext (`channel_codec_is_unencrypted=1`);
+  mode `2` sets all channels to encrypted (`channel_codec_is_unencrypted=0`).
+  On TS6 6.0.0-beta15.1, the server relayed plaintext voice as plaintext
+  and encrypted voice as encrypted in all three modes. Even forced-on
+  mode does not protect a frame sent in plaintext.
 - `SendVoice` rejects a frame larger than `client.MaxVoiceFrameSize` (484 bytes)
   with `client.ErrVoiceFrameTooLarge` before taking a voice packet id and sends
   nothing.

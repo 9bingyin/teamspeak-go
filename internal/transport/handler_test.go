@@ -213,7 +213,7 @@ func TestHandlerReceive_Init1Packet_CallsOnPacket(t *testing.T) {
 	step0Data[0] = 0x00
 	binary.LittleEndian.PutUint32(step0Data[9:13], 0xCAFEBABE)
 
-	raw := buildS2CPacket(make([]byte, 8), 0, byte(PacketTypeInit1), step0Data)
+	raw := buildS2CPacket([]byte("TS3INIT1"), 0, byte(PacketTypeInit1), step0Data)
 	_, writeErr := serverConn.Write(raw)
 	if writeErr != nil {
 		t.Fatalf("Write: %v", writeErr)
@@ -572,7 +572,7 @@ func TestHandlerSendWhisperPacket_Format(t *testing.T) {
 	_ = readPacket(t, serverConn)
 
 	audio := []byte{0xaa, 0xbb, 0xcc}
-	err := h.SendWhisperPacket(audio, []uint16{0x0102, 0x0304}, nil, 5)
+	err := h.SendWhisperPacket(audio, []uint16{0x0102, 0x0304}, nil, 5, false)
 	if err != nil {
 		t.Fatalf("SendWhisperPacket: %v", err)
 	}
@@ -606,11 +606,11 @@ func TestHandlerSendWhisperPacket_RejectsUnencodableTargets(t *testing.T) {
 	defer func() { _ = h.Close() }()
 	_ = readPacket(t, serverConn)
 
-	err := h.SendWhisperPacket([]byte{1}, nil, nil, 5)
+	err := h.SendWhisperPacket([]byte{1}, nil, nil, 5, false)
 	if !errors.Is(err, ErrNoWhisperTargets) {
 		t.Errorf("no targets: got %v, want ErrNoWhisperTargets", err)
 	}
-	err = h.SendWhisperPacket([]byte{1}, make([]uint16, 33), nil, 5)
+	err = h.SendWhisperPacket([]byte{1}, make([]uint16, 33), nil, 5, false)
 	if !errors.Is(err, ErrTooManyWhisperTargets) {
 		t.Errorf("33 targets: got %v, want ErrTooManyWhisperTargets", err)
 	}
@@ -621,11 +621,11 @@ func TestHandlerSendWhisperPacket_RejectsTooManyChannels(t *testing.T) {
 	defer func() { _ = h.Close() }()
 	_ = readPacket(t, serverConn)
 
-	err := h.SendWhisperPacket([]byte{1}, nil, make([]uint64, 256), 5)
+	err := h.SendWhisperPacket([]byte{1}, nil, make([]uint64, 256), 5, false)
 	if !errors.Is(err, ErrTooManyWhisperChannels) {
 		t.Errorf("256 channels: got %v, want ErrTooManyWhisperChannels", err)
 	}
-	err = h.SendWhisperPacket([]byte{1}, nil, make([]uint64, 255), 5)
+	err = h.SendWhisperPacket([]byte{1}, nil, make([]uint64, 255), 5, false)
 	if err != nil {
 		t.Errorf("255 channels: %v", err)
 	}
@@ -638,7 +638,7 @@ func TestHandlerSendWhisperPacket_ChannelsAndClientsLayout(t *testing.T) {
 	defer func() { _ = h.Close() }()
 	_ = readPacket(t, serverConn)
 
-	err := h.SendWhisperPacket([]byte{0xaa, 0xbb}, []uint16{0x0102}, []uint64{0x0102030405060708, 9}, 5)
+	err := h.SendWhisperPacket([]byte{0xaa, 0xbb}, []uint16{0x0102}, []uint64{0x0102030405060708, 9}, 5, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -666,7 +666,7 @@ func TestHandlerSendGroupWhisperPacket_Layout(t *testing.T) {
 	defer func() { _ = h.Close() }()
 	_ = readPacket(t, serverConn)
 
-	err := h.SendGroupWhisperPacket([]byte{0xaa}, 1, 4, 0x0a0b, 5)
+	err := h.SendGroupWhisperPacket([]byte{0xaa}, 1, 4, 0x0a0b, 5, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -678,7 +678,7 @@ func TestHandlerSendGroupWhisperPacket_Layout(t *testing.T) {
 	if !bytes.Equal(pkt[13:], want) {
 		t.Errorf("payload = %x, want %x", pkt[13:], want)
 	}
-	err = h.SendGroupWhisperPacket(nil, 3, 0, 0, 5)
+	err = h.SendGroupWhisperPacket(nil, 3, 0, 0, 5, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -764,7 +764,7 @@ func injectInit1(t *testing.T, serverConn *packetPipe, step byte) [][]byte {
 
 	data := make([]byte, 21)
 	data[0] = step
-	_, err := serverConn.Write(buildS2CPacket(make([]byte, 8), 0, byte(PacketTypeInit1), data))
+	_, err := serverConn.Write(buildS2CPacket([]byte("TS3INIT1"), 0, byte(PacketTypeInit1), data))
 	if err != nil {
 		t.Fatalf("Write Init1: %v", err)
 	}

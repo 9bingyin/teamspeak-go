@@ -111,22 +111,22 @@ func (a *myTeamSpeakAccount) clientInitFields(tc *crypto.Crypt) ([][2]string, er
 	_, _ = secret.SetBytesModOrder(a.privateKey[:])
 
 	// Use the already-expanded scalar: r = SHA-512(scalar || message) mod L.
-	var nonceInput [scalar.ScalarSize + len(message)]byte
-	copy(nonceInput[:], a.privateKey[:])
-	copy(nonceInput[scalar.ScalarSize:], message[:])
-	digest := sha512.Sum512(nonceInput[:])
-	clear(nonceInput[:])
+	nonceInput := make([]byte, scalar.ScalarSize+len(message))
+	copy(nonceInput, a.privateKey[:])
+	copy(nonceInput[scalar.ScalarSize:], message)
+	digest := sha512.Sum512(nonceInput)
+	clear(nonceInput)
 	_, _ = nonce.SetBytesModOrderWide(digest[:])
 	clear(digest[:])
 	r := myTeamSpeakBasepoint(&nonce)
 
-	var challengeInput [ed25519.SignatureSize + len(message)]byte
-	copy(challengeInput[:], r[:])
+	challengeInput := make([]byte, ed25519.SignatureSize+len(message))
+	copy(challengeInput, r[:])
 	copy(challengeInput[ed25519.PublicKeySize:], a.publicKey[:])
-	copy(challengeInput[ed25519.SignatureSize:], message[:])
-	digest = sha512.Sum512(challengeInput[:])
-	clear(challengeInput[:])
-	clear(message[:])
+	copy(challengeInput[ed25519.SignatureSize:], message)
+	digest = sha512.Sum512(challengeInput)
+	clear(challengeInput)
+	clear(message)
 	_, _ = k.SetBytesModOrderWide(digest[:])
 	clear(digest[:])
 
